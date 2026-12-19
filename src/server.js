@@ -15,6 +15,8 @@ import {
   reconcileDrawer,
 } from "./finance.js";
 import { createPaperService } from "./paper.js";
+import { readJson, securityHeaders, loginLimiter, text } from "./http-utils.js";
+const limitLogin = loginLimiter();
 
 // Local deployment: SQLite keeps cash, debt, and audit records in one database.
 // Amounts are integer centavos throughout the application.
@@ -38,12 +40,33 @@ CREATE TABLE IF NOT EXISTS audit(id TEXT PRIMARY KEY, actor_id TEXT REFERENCES u
 `);
 // Existing installations predate first-login password changes, so migrate them
 // in place without forcing established accounts through the new flow.
-if (!db.prepare("PRAGMA table_info(users)").all().some((column) => column.name === "must_change_password"))
-  db.exec("ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0");
-if (!db.prepare("PRAGMA table_info(users)").all().some((column) => column.name === "profile_details"))
-  db.exec("ALTER TABLE users ADD COLUMN profile_details TEXT NOT NULL DEFAULT ''");
-if (!db.prepare("PRAGMA table_info(users)").all().some((column) => column.name === "profile_picture"))
-  db.exec("ALTER TABLE users ADD COLUMN profile_picture TEXT NOT NULL DEFAULT ''");
+if (
+  !db
+    .prepare("PRAGMA table_info(users)")
+    .all()
+    .some((column) => column.name === "must_change_password")
+)
+  db.exec(
+    "ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0",
+  );
+if (
+  !db
+    .prepare("PRAGMA table_info(users)")
+    .all()
+    .some((column) => column.name === "profile_details")
+)
+  db.exec(
+    "ALTER TABLE users ADD COLUMN profile_details TEXT NOT NULL DEFAULT ''",
+  );
+if (
+  !db
+    .prepare("PRAGMA table_info(users)")
+    .all()
+    .some((column) => column.name === "profile_picture")
+)
+  db.exec(
+    "ALTER TABLE users ADD COLUMN profile_picture TEXT NOT NULL DEFAULT ''",
+  );
 const now = () => new Date().toISOString();
 const id = () => randomUUID();
 const hashPassword = (password) => {
@@ -51,6 +74,7 @@ const hashPassword = (password) => {
   return `${salt}:${scryptSync(password, salt, 64).toString("hex")}`;
 };
 const verifyPassword = (password, stored) => {
+  if (typeof password !== "string" || password.length > 1024) return false;
   const [salt, hash] = stored.split(":");
   return timingSafeEqual(
     scryptSync(password, salt, 64),
@@ -135,32 +159,23 @@ function json(res, status, value, headers = {}) {
   });
   res.end(JSON.stringify(value));
 }
-function body(req) {
-  // Reject malformed JSON at the boundary before any database change.
-  return new Promise((resolve, reject) => {
-    let raw = "";
-    req.on("data", (chunk) => {
-      raw += chunk;
-      if (raw.length > 100000) reject(appError("Request too large", 413));
-    });
-    req.on("end", () => {
-      try {
-        resolve(raw ? JSON.parse(raw) : {});
-      } catch {
-        reject(appError("Invalid JSON"));
-      }
-    });
-  });
-}
+const body = readJson;
 const buyerSummary = (buyerId) => {
   const buyer = findUser(buyerId);
   if (!buyer) throw appError("Buyer not found", 404);
   return {
     ...buyer,
-    balanceMinor: balance(buyerId),
+    balanceMinor:
+      balance(buyerId) +
+      paper.buyerLedger(buyerId).reduce((sum, e) => sum + e.amount, 0),
     availableCreditMinor: Math.max(
       0,
-      buyer.credit_limit - Math.max(0, balance(buyerId)),
+      buyer.credit_limit -
+        Math.max(
+          0,
+          balance(buyerId) +
+            paper.buyerLedger(buyerId).reduce((sum, e) => sum + e.amount, 0),
+        ),
     ),
   };
 };
@@ -171,6 +186,8 @@ async function api(req, res, path) {
   }
   if (method === "POST" && path === "/api/login") {
     const input = await body(req);
+    text(input.username, "Username", 120);
+    limitLogin(input.username);
     const row = db
       .prepare("SELECT * FROM users WHERE username=? AND active=1")
       .get(input.username);
@@ -192,6 +209,11 @@ async function api(req, res, path) {
     });
   }
   const user = authentication(req);
+  if (
+    user.must_change_password &&
+    !["/api/me", "/api/logout", "/api/change-password"].includes(path)
+  )
+    throw appError("Change your temporary password before continuing", 403);
   if (method === "PATCH" && path === "/api/profile") {
     const input = await body(req);
     const name = input.name?.trim();
@@ -199,13 +221,19 @@ async function api(req, res, path) {
     const details = input.profileDetails?.trim() || "";
     const picture = input.profilePicture || "";
     if (!name || !username || details.length > 500)
-      throw appError("Name and username are required; profile details are limited to 500 characters");
+      throw appError(
+        "Name and username are required; profile details are limited to 500 characters",
+      );
     if (
       picture &&
-      (!/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(picture) ||
+      (!/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(
+        picture,
+      ) ||
         picture.length > 350000)
     )
-      throw appError("Profile picture must be a PNG, JPEG, or WebP image under 250 KB");
+      throw appError(
+        "Profile picture must be a PNG, JPEG, or WebP image under 250 KB",
+      );
     const duplicate = db
       .prepare("SELECT id FROM users WHERE username=? COLLATE NOCASE AND id<>?")
       .get(username, user.id);
@@ -235,7 +263,9 @@ async function api(req, res, path) {
     db.prepare(
       "UPDATE users SET password_hash=?,must_change_password=0 WHERE id=?",
     ).run(hashPassword(input.newPassword), user.id);
-    audit(user.id, "CHANGE_PASSWORD", user.id, { firstLogin: !!user.must_change_password });
+    audit(user.id, "CHANGE_PASSWORD", user.id, {
+      firstLogin: !!user.must_change_password,
+    });
     return json(res, 200, findUser(user.id));
   }
   // A temporary-password session may only identify itself, change its password,
@@ -248,6 +278,37 @@ async function api(req, res, path) {
     throw appError("Change your temporary password before continuing", 403);
   // The paper workflow is intentionally separate from the older menu POS routes.
   if (path.startsWith("/api/paper/")) {
+    if (method === "PUT" && /^\/api\/paper\/people\/[^/]+\/buyer$/.test(path)) {
+      roles(user, "ADMIN");
+      const input = await body(req);
+      return json(
+        res,
+        200,
+        paper.linkBuyer(path.split("/")[4], input.buyerId, user.id),
+      );
+    }
+    if (method === "GET" && path === "/api/paper/history") {
+      roles(user, "ADMIN");
+      return json(res, 200, {
+        slips: db
+          .prepare(
+            "SELECT * FROM paper_slips WHERE recorded_by=? ORDER BY created_at DESC",
+          )
+          .all(user.id),
+        collections: db
+          .prepare(
+            "SELECT * FROM paper_collections WHERE recorded_by=? ORDER BY created_at DESC",
+          )
+          .all(user.id),
+        voids: db
+          .prepare("SELECT * FROM paper_voids WHERE actor_id=?")
+          .all(user.id),
+      });
+    }
+    if (method === "POST" && path === "/api/paper/void") {
+      roles(user, "ADMIN");
+      return json(res, 200, paper.voidRecord(await body(req), user.id));
+    }
     if (method === "GET" && path === "/api/paper/fields") {
       roles(user, "ADMIN", "CASHIER", "GUARD");
       return json(res, 200, paper.listFields());
@@ -258,7 +319,11 @@ async function api(req, res, path) {
     }
     if (method === "PATCH" && /^\/api\/paper\/fields\/[^/]+$/.test(path)) {
       roles(user, "ADMIN");
-      return json(res, 200, paper.updateField(path.split("/")[4], await body(req), user.id));
+      return json(
+        res,
+        200,
+        paper.updateField(path.split("/")[4], await body(req), user.id),
+      );
     }
     if (method === "DELETE" && /^\/api\/paper\/fields\/[^/]+$/.test(path)) {
       roles(user, "ADMIN");
@@ -274,7 +339,11 @@ async function api(req, res, path) {
     }
     if (method === "PATCH" && /^\/api\/paper\/people\/[^/]+$/.test(path)) {
       roles(user, "ADMIN", "CASHIER");
-      return json(res, 200, paper.updatePerson(path.split("/")[4], await body(req), user.id));
+      return json(
+        res,
+        200,
+        paper.updatePerson(path.split("/")[4], await body(req), user.id),
+      );
     }
     if (method === "DELETE" && /^\/api\/paper\/people\/[^/]+$/.test(path)) {
       roles(user, "ADMIN", "CASHIER");
@@ -316,7 +385,11 @@ async function api(req, res, path) {
     if (method === "GET" && path === "/api/paper/report") {
       roles(user, "ADMIN", "CASHIER");
       const query = new URL(req.url, "http://localhost").searchParams;
-      return json(res, 200, paper.report(query.get("from"), query.get("to"), user.id));
+      return json(
+        res,
+        200,
+        paper.report(query.get("from"), query.get("to"), user.id),
+      );
     }
     throw appError("Paper route not found", 404);
   }
@@ -331,8 +404,7 @@ async function api(req, res, path) {
       200,
       { ok: true },
       {
-        "set-cookie":
-          `canteen_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secureCookie ? "; Secure" : ""}`,
+        "set-cookie": `canteen_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secureCookie ? "; Secure" : ""}`,
       },
     );
   }
@@ -425,7 +497,7 @@ async function api(req, res, path) {
       )
       .get(query);
     if (!buyer) throw appError("Buyer not found", 404);
-    const amount = balance(buyer.id);
+    const amount = buyerSummary(buyer.id).balanceMinor;
     return json(res, 200, {
       name: buyer.name,
       sectionId: buyer.section_id,
@@ -510,10 +582,9 @@ async function api(req, res, path) {
       );
       // A password reset revokes existing sessions so old credentials stop working.
       if (input.password) {
-        db.prepare("UPDATE users SET password_hash=?,must_change_password=1 WHERE id=?").run(
-          hashPassword(input.password),
-          targetId,
-        );
+        db.prepare(
+          "UPDATE users SET password_hash=?,must_change_password=1 WHERE id=?",
+        ).run(hashPassword(input.password), targetId);
         db.prepare("DELETE FROM sessions WHERE user_id=?").run(targetId);
       }
       const result = findUser(targetId);
@@ -541,7 +612,9 @@ async function api(req, res, path) {
         .prepare(
           "SELECT id,amount,type,sale_id,reference,created_at FROM ledger WHERE buyer_id=? ORDER BY created_at DESC",
         )
-        .all(buyerId),
+        .all(buyerId)
+        .concat(paper.buyerLedger(buyerId))
+        .sort((a, b) => b.created_at.localeCompare(a.created_at)),
     );
   }
   if (method === "GET" && path.startsWith("/api/buyers/")) {
@@ -961,6 +1034,7 @@ async function api(req, res, path) {
 
 const webRoot = join(process.cwd(), "web");
 const server = http.createServer(async (req, res) => {
+  securityHeaders(res);
   try {
     const url = new URL(req.url, "http://localhost");
     if (
@@ -1016,7 +1090,5 @@ const server = http.createServer(async (req, res) => {
 });
 const host = process.env.HOST || "127.0.0.1";
 server.listen(Number(process.env.PORT || 3000), host, () =>
-  console.log(
-    `Canteen running at http://${host}:${process.env.PORT || 3000}`,
-  ),
+  console.log(`Canteen running at http://${host}:${process.env.PORT || 3000}`),
 );

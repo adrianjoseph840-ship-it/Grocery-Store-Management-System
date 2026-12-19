@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto";
 /** Paper-slip ledger. It lives beside the older POS tables so existing data survives. */
 export function createPaperService(db, { audit, transactional, appError }) {
   db.exec(`
-    CREATE TABLE IF NOT EXISTS paper_fields (
+    CREATE TABLE IF NOT EXISTS paper_voids(record_id TEXT PRIMARY KEY, record_type TEXT NOT NULL CHECK(record_type IN ('SLIP','COLLECTION')), void_date TEXT NOT NULL, reason TEXT NOT NULL, actor_id TEXT NOT NULL REFERENCES users(id), created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS paper_fields (
       id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE,
       kind TEXT NOT NULL CHECK(kind IN ('CREDIT','CASH')), created_at TEXT NOT NULL
     );
@@ -41,15 +42,60 @@ export function createPaperService(db, { audit, transactional, appError }) {
       .all()
       .some((column) => column.name === "owner_id")
   ) {
-    db.exec("ALTER TABLE paper_people ADD COLUMN owner_id TEXT REFERENCES users(id)");
-    const existingOwner = db
-      .prepare("SELECT id FROM users WHERE username='admin' COLLATE NOCASE LIMIT 1")
-      .get()?.id || db.prepare("SELECT id FROM users ORDER BY rowid LIMIT 1").get()?.id;
+    db.exec(
+      "ALTER TABLE paper_people ADD COLUMN owner_id TEXT REFERENCES users(id)",
+    );
+    const existingOwner =
+      db
+        .prepare(
+          "SELECT id FROM users WHERE username='admin' COLLATE NOCASE LIMIT 1",
+        )
+        .get()?.id ||
+      db.prepare("SELECT id FROM users ORDER BY rowid LIMIT 1").get()?.id;
     if (existingOwner)
-      db.prepare("UPDATE paper_people SET owner_id=? WHERE owner_id IS NULL").run(existingOwner);
+      db.prepare(
+        "UPDATE paper_people SET owner_id=? WHERE owner_id IS NULL",
+      ).run(existingOwner);
   }
-  db.exec("CREATE INDEX IF NOT EXISTS paper_people_owner_idx ON paper_people(owner_id,field_id,name)");
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS paper_people_owner_idx ON paper_people(owner_id,field_id,name)",
+  );
 
+  if (
+    !db
+      .prepare("PRAGMA table_info(paper_people)")
+      .all()
+      .some((c) => c.name === "buyer_id")
+  )
+    db.exec(
+      "ALTER TABLE paper_people ADD COLUMN buyer_id TEXT REFERENCES users(id)",
+    );
+  function buyerLedger(buyerId) {
+    return db
+      .prepare(
+        `SELECT s.id,s.amount_minor amount,'PAPER_SLIP' type,s.reference,s.created_at FROM paper_slips s JOIN paper_people p ON p.id=s.person_id JOIN paper_fields f ON f.id=s.field_id WHERE p.buyer_id=? AND f.kind='CREDIT'
+      UNION ALL SELECT c.id,-c.amount_minor amount,'PAYMENT' type,c.reference,c.created_at FROM paper_collections c JOIN paper_slips s ON s.id=c.slip_id JOIN paper_people p ON p.id=s.person_id WHERE p.buyer_id=?
+ UNION ALL SELECT v.record_id,-s.amount_minor,'SLIP_REVERSAL',v.reason,v.created_at FROM paper_voids v JOIN paper_slips s ON s.id=v.record_id JOIN paper_people p ON p.id=s.person_id WHERE p.buyer_id=? AND v.record_type='SLIP'
+ UNION ALL SELECT v.record_id,c.amount_minor,'PAYMENT_REVERSAL',v.reason,v.created_at FROM paper_voids v JOIN paper_collections c ON c.id=v.record_id JOIN paper_slips s ON s.id=c.slip_id JOIN paper_people p ON p.id=s.person_id WHERE p.buyer_id=? AND v.record_type='COLLECTION'
+ ORDER BY 5 DESC`,
+      )
+      .all(buyerId, buyerId, buyerId, buyerId);
+  }
+  function linkBuyer(personId, buyerId, actor) {
+    const buyer = db
+      .prepare("SELECT id FROM users WHERE id=? AND role='BUYER'")
+      .get(buyerId);
+    if (!buyer) throw appError("Choose a buyer account");
+    const result = db
+      .prepare(
+        "UPDATE paper_people SET buyer_id=? WHERE id=? AND owner_id=? AND buyer_id IS NULL",
+      )
+      .run(buyerId, personId, actor);
+    if (!result.changes)
+      throw appError("Person not found or already linked", 409);
+    audit(actor, "LINK_PAPER_BUYER", personId, { buyerId });
+    return { ok: true };
+  }
   // Default fields match the paper piles used at the counter. Custom fields are credit.
   for (const [name, kind] of [
     ["Guards", "CREDIT"],
@@ -126,25 +172,38 @@ export function createPaperService(db, { audit, transactional, appError }) {
   }
   function updateField(fieldId, input, actor) {
     const current = field(fieldId);
-    if (current.kind === "CASH") throw appError("The Cash field cannot be changed");
+    if (current.kind === "CASH")
+      throw appError("The Cash field cannot be changed");
     const name = input.name?.trim();
     if (!name || name.length > 80)
       throw appError("Field name must be 1–80 characters");
     const duplicate = db
-      .prepare("SELECT id FROM paper_fields WHERE name=? COLLATE NOCASE AND id<>?")
+      .prepare(
+        "SELECT id FROM paper_fields WHERE name=? COLLATE NOCASE AND id<>?",
+      )
       .get(name, fieldId);
     if (duplicate) throw appError("Field already exists", 409);
     db.prepare("UPDATE paper_fields SET name=? WHERE id=?").run(name, fieldId);
-    audit(actor, "UPDATE_PAPER_FIELD", fieldId, { before: current.name, after: name });
+    audit(actor, "UPDATE_PAPER_FIELD", fieldId, {
+      before: current.name,
+      after: name,
+    });
     return { ...current, name };
   }
   function deleteField(fieldId, actor) {
     const current = field(fieldId);
-    if (current.kind === "CASH") throw appError("The Cash field cannot be deleted");
-    const people = db.prepare("SELECT COUNT(*) count FROM paper_people WHERE field_id=?").get(fieldId).count;
-    const slips = db.prepare("SELECT COUNT(*) count FROM paper_slips WHERE field_id=?").get(fieldId).count;
+    if (current.kind === "CASH")
+      throw appError("The Cash field cannot be deleted");
+    const people = db
+      .prepare("SELECT COUNT(*) count FROM paper_people WHERE field_id=?")
+      .get(fieldId).count;
+    const slips = db
+      .prepare("SELECT COUNT(*) count FROM paper_slips WHERE field_id=?")
+      .get(fieldId).count;
     if (people || slips)
-      throw appError("Move or delete this field's workers first; fields with slip history cannot be deleted");
+      throw appError(
+        "Move or delete this field's workers first; fields with slip history cannot be deleted",
+      );
     db.prepare("DELETE FROM paper_fields WHERE id=?").run(fieldId);
     audit(actor, "DELETE_PAPER_FIELD", fieldId, { name: current.name });
     return { ok: true };
@@ -154,9 +213,9 @@ export function createPaperService(db, { audit, transactional, appError }) {
       .prepare(
         `SELECT p.*,f.name field_name,
         COALESCE((SELECT SUM(s.amount_minor) FROM paper_slips s
-          WHERE s.recorded_by=p.owner_id AND (s.person_id=p.id OR (s.person_id IS NULL AND s.person_name=p.name COLLATE NOCASE AND s.field_id=p.field_id))),0) -
+          WHERE NOT EXISTS(SELECT 1 FROM paper_voids v WHERE v.record_id=s.id) AND s.recorded_by=p.owner_id AND (s.person_id=p.id OR (s.person_id IS NULL AND s.person_name=p.name COLLATE NOCASE AND s.field_id=p.field_id))),0) -
         COALESCE((SELECT SUM(c.amount_minor) FROM paper_collections c JOIN paper_slips s ON s.id=c.slip_id
-          WHERE s.recorded_by=p.owner_id AND (s.person_id=p.id OR (s.person_id IS NULL AND s.person_name=p.name COLLATE NOCASE AND s.field_id=p.field_id))),0) outstanding_minor
+          WHERE NOT EXISTS(SELECT 1 FROM paper_voids v WHERE v.record_id=c.id) AND NOT EXISTS(SELECT 1 FROM paper_voids v WHERE v.record_id=s.id) AND s.recorded_by=p.owner_id AND (s.person_id=p.id OR (s.person_id IS NULL AND s.person_name=p.name COLLATE NOCASE AND s.field_id=p.field_id))),0) outstanding_minor
         FROM paper_people p JOIN paper_fields f ON f.id=p.field_id
         WHERE p.owner_id=?
         ORDER BY f.name,p.name`,
@@ -173,12 +232,16 @@ export function createPaperService(db, { audit, transactional, appError }) {
     if (
       employeeCode &&
       db
-        .prepare("SELECT id FROM paper_people WHERE employee_code=? AND owner_id=?")
+        .prepare(
+          "SELECT id FROM paper_people WHERE employee_code=? AND owner_id=?",
+        )
         .get(employeeCode, actor)
     )
       throw appError("Employee code already exists", 409);
     const id = randomUUID();
-    db.prepare("INSERT INTO paper_people(id,name,employee_code,field_id,created_at,owner_id) VALUES(?,?,?,?,?,?)").run(
+    db.prepare(
+      "INSERT INTO paper_people(id,name,employee_code,field_id,created_at,owner_id) VALUES(?,?,?,?,?,?)",
+    ).run(
       id,
       name,
       employeeCode,
@@ -190,7 +253,9 @@ export function createPaperService(db, { audit, transactional, appError }) {
     return { id, name, employeeCode, fieldId: input.fieldId };
   }
   function updatePerson(personId, input, actor) {
-    const current = db.prepare("SELECT * FROM paper_people WHERE id=? AND owner_id=?").get(personId, actor);
+    const current = db
+      .prepare("SELECT * FROM paper_people WHERE id=? AND owner_id=?")
+      .get(personId, actor);
     if (!current) throw appError("Person not found", 404);
     const name = input.name?.trim();
     const employeeCode = input.employeeCode?.trim() || null;
@@ -198,21 +263,39 @@ export function createPaperService(db, { audit, transactional, appError }) {
       throw appError("Person name must be 1–120 characters");
     if (field(input.fieldId).kind !== "CREDIT")
       throw appError("Choose a payroll field");
-    const duplicate = employeeCode && db
-      .prepare("SELECT id FROM paper_people WHERE employee_code=? AND id<>? AND owner_id=?")
-      .get(employeeCode, personId, actor);
+    const duplicate =
+      employeeCode &&
+      db
+        .prepare(
+          "SELECT id FROM paper_people WHERE employee_code=? AND id<>? AND owner_id=?",
+        )
+        .get(employeeCode, personId, actor);
     if (duplicate) throw appError("Employee code already exists", 409);
-    db.prepare("UPDATE paper_people SET name=?,employee_code=?,field_id=? WHERE id=?")
-      .run(name, employeeCode, input.fieldId, personId);
-    audit(actor, "UPDATE_PAPER_PERSON", personId, { name, employeeCode, fieldId: input.fieldId });
+    db.prepare(
+      "UPDATE paper_people SET name=?,employee_code=?,field_id=? WHERE id=?",
+    ).run(name, employeeCode, input.fieldId, personId);
+    audit(actor, "UPDATE_PAPER_PERSON", personId, {
+      name,
+      employeeCode,
+      fieldId: input.fieldId,
+    });
     return { id: personId, name, employeeCode, fieldId: input.fieldId };
   }
   function deletePerson(personId, actor) {
-    const current = db.prepare("SELECT * FROM paper_people WHERE id=? AND owner_id=?").get(personId, actor);
+    const current = db
+      .prepare("SELECT * FROM paper_people WHERE id=? AND owner_id=?")
+      .get(personId, actor);
     if (!current) throw appError("Person not found", 404);
+    if (
+      db
+        .prepare("SELECT id FROM paper_slips WHERE person_id=? LIMIT 1")
+        .get(personId)
+    )
+      throw appError("People with financial history must be retained");
     transactional(() => {
-      db.prepare("UPDATE paper_slips SET person_name=COALESCE(person_name,?),person_id=NULL WHERE person_id=?")
-        .run(current.name, personId);
+      db.prepare(
+        "UPDATE paper_slips SET person_name=COALESCE(person_name,?),person_id=NULL WHERE person_id=?",
+      ).run(current.name, personId);
       db.prepare("DELETE FROM paper_people WHERE id=?").run(personId);
       audit(actor, "DELETE_PAPER_PERSON", personId, { name: current.name });
     });
@@ -222,11 +305,11 @@ export function createPaperService(db, { audit, transactional, appError }) {
     return db
       .prepare(
         `SELECT s.*,f.name field_name,f.kind field_kind,COALESCE(s.person_name,p.name) display_name,
-      COALESCE((SELECT SUM(c.amount_minor) FROM paper_collections c WHERE c.slip_id=s.id),0) collected_minor
+      COALESCE((SELECT SUM(c.amount_minor) FROM paper_collections c WHERE c.slip_id=s.id AND NOT EXISTS(SELECT 1 FROM paper_voids v WHERE v.record_id=c.id)),0) collected_minor
       FROM paper_slips s JOIN paper_fields f ON f.id=s.field_id
       LEFT JOIN paper_people p ON p.id=s.person_id
-      WHERE s.recorded_by=?
-      ORDER BY s.slip_date DESC,s.created_at DESC LIMIT 500`,
+      WHERE s.recorded_by=? AND NOT EXISTS(SELECT 1 FROM paper_voids v WHERE v.record_id=s.id)
+      ORDER BY s.slip_date DESC,s.created_at DESC`,
       )
       .all(owner);
   }
@@ -253,6 +336,7 @@ export function createPaperService(db, { audit, transactional, appError }) {
     amount(input.amountMinor);
     date(input.slipDate);
     key(requestKey);
+    requestKey = actor + ":" + requestKey;
     const existing = db
       .prepare("SELECT id FROM paper_slips WHERE request_key=?")
       .get(requestKey);
@@ -312,6 +396,12 @@ export function createPaperService(db, { audit, transactional, appError }) {
         .get(requestKey);
       if (existing) return { id: existing.id, duplicate: true };
       const original = slip(input.slipId);
+      if (
+        db
+          .prepare("SELECT record_id FROM paper_voids WHERE record_id=?")
+          .get(original.id)
+      )
+        throw appError("Slip is voided");
       if (original.recorded_by !== actor)
         throw appError("Paper slip not found", 404);
       if (field(original.field_id).kind === "CASH")
@@ -320,7 +410,7 @@ export function createPaperService(db, { audit, transactional, appError }) {
         throw appError("Collection date cannot precede the slip date");
       const paid = db
         .prepare(
-          "SELECT COALESCE(SUM(amount_minor),0) amount FROM paper_collections WHERE slip_id=?",
+          "SELECT COALESCE(SUM(amount_minor),0) amount FROM paper_collections WHERE slip_id=? AND NOT EXISTS(SELECT 1 FROM paper_voids v WHERE v.record_id=paper_collections.id)",
         )
         .get(original.id).amount;
       if (input.amountMinor > original.amount_minor - paid)
@@ -337,6 +427,22 @@ export function createPaperService(db, { audit, transactional, appError }) {
         new Date().toISOString(),
         requestKey,
       );
+      const timeline = db
+        .prepare(
+          `SELECT day,SUM(delta) delta FROM (
+        SELECT collection_date day,amount_minor delta FROM paper_collections WHERE slip_id=?
+        UNION ALL SELECT v.void_date day,-c.amount_minor delta FROM paper_voids v JOIN paper_collections c ON c.id=v.record_id WHERE c.slip_id=?
+      ) GROUP BY day ORDER BY day`,
+        )
+        .all(original.id, original.id);
+      let running = 0;
+      for (const event of timeline) {
+        running += event.delta;
+        if (running > original.amount_minor)
+          throw appError(
+            "Collection would overpay the slip on an historical date",
+          );
+      }
       audit(actor, "ADD_PAPER_COLLECTION", id, {
         slipId: original.id,
         amountMinor: input.amountMinor,
@@ -346,6 +452,70 @@ export function createPaperService(db, { audit, transactional, appError }) {
         id,
         remainingMinor: original.amount_minor - paid - input.amountMinor,
       };
+    });
+  }
+  function voidRecord(input, actor) {
+    return transactional(() => {
+      date(input.voidDate);
+      if (
+        typeof input.reason !== "string" ||
+        !input.reason.trim() ||
+        input.reason.length > 500
+      )
+        throw appError(
+          "A correction reason is required (up to 500 characters)",
+        );
+      if (!["SLIP", "COLLECTION"].includes(input.type))
+        throw appError("Invalid correction type");
+      if (
+        db
+          .prepare("SELECT record_id FROM paper_voids WHERE record_id=?")
+          .get(input.id)
+      )
+        return { ok: true };
+      const record = db
+        .prepare(
+          input.type === "SLIP"
+            ? "SELECT * FROM paper_slips WHERE id=? AND recorded_by=?"
+            : "SELECT * FROM paper_collections WHERE id=? AND recorded_by=?",
+        )
+        .get(input.id, actor);
+      if (!record) throw appError("Record not found", 404);
+      if (input.voidDate < (record.slip_date || record.collection_date))
+        throw appError("Correction cannot precede original date");
+      if (
+        input.type === "SLIP" &&
+        db
+          .prepare(
+            "SELECT id FROM paper_collections c WHERE slip_id=? AND NOT EXISTS(SELECT 1 FROM paper_voids v WHERE v.record_id=c.id)",
+          )
+          .get(input.id)
+      )
+        throw appError("Reverse collections before reversing the slip");
+      if (input.type === "SLIP") {
+        const latest = db
+          .prepare(
+            "SELECT MAX(v.void_date) latest FROM paper_voids v JOIN paper_collections c ON c.id=v.record_id WHERE c.slip_id=?",
+          )
+          .get(input.id).latest;
+        if (latest && input.voidDate < latest)
+          throw appError(
+            "Slip correction cannot precede collection corrections",
+          );
+      }
+      db.prepare("INSERT INTO paper_voids VALUES(?,?,?,?,?,?)").run(
+        input.id,
+        input.type,
+        input.voidDate,
+        input.reason.trim(),
+        actor,
+        new Date().toISOString(),
+      );
+      audit(actor, "VOID_PAPER_" + input.type, input.id, {
+        reason: input.reason,
+        voidDate: input.voidDate,
+      });
+      return { ok: true };
     });
   }
   function report(from, to, owner) {
@@ -365,13 +535,36 @@ export function createPaperService(db, { audit, transactional, appError }) {
     }));
     const byId = new Map(fields.map((f) => [f.id, f]));
     const slips = db
-      .prepare("SELECT id,field_id,amount_minor,slip_date FROM paper_slips WHERE recorded_by=?")
+      .prepare(
+        "SELECT id,field_id,amount_minor,slip_date FROM paper_slips WHERE recorded_by=?",
+      )
       .all(owner);
     const collections = db
       .prepare(
         "SELECT c.slip_id,c.amount_minor,c.method,c.collection_date,s.field_id FROM paper_collections c JOIN paper_slips s ON s.id=c.slip_id WHERE s.recorded_by=?",
       )
       .all(owner);
+    for (const reversal of db
+      .prepare(
+        "SELECT v.*,s.field_id,s.amount_minor FROM paper_voids v JOIN paper_slips s ON s.id=v.record_id WHERE v.record_type='SLIP' AND s.recorded_by=?",
+      )
+      .all(owner))
+      slips.push({
+        field_id: reversal.field_id,
+        amount_minor: -reversal.amount_minor,
+        slip_date: reversal.void_date,
+      });
+    for (const reversal of db
+      .prepare(
+        "SELECT v.*,s.field_id,c.amount_minor,c.method FROM paper_voids v JOIN paper_collections c ON c.id=v.record_id JOIN paper_slips s ON s.id=c.slip_id WHERE v.record_type='COLLECTION' AND s.recorded_by=?",
+      )
+      .all(owner))
+      collections.push({
+        field_id: reversal.field_id,
+        amount_minor: -reversal.amount_minor,
+        method: reversal.method,
+        collection_date: reversal.void_date,
+      });
     const inRange = (day) => (!from || day >= from) && (!to || day <= to);
     for (const s of slips) {
       const f = byId.get(s.field_id);
@@ -408,6 +601,9 @@ export function createPaperService(db, { audit, transactional, appError }) {
     };
   }
   return {
+    voidRecord,
+    buyerLedger,
+    linkBuyer,
     listFields,
     addField,
     updateField,
