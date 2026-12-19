@@ -76,7 +76,9 @@ async function showApp() {
           "Paper slips",
           "People & departments",
           "Debt monitor",
+          "Collections",
           "Weekly report",
+          "Corrections",
           "Accounts",
           "Audit",
           "My profile",
@@ -87,6 +89,7 @@ async function showApp() {
             "Paper slips",
             "People & departments",
             "Debt monitor",
+            "Collections",
             "Weekly report",
             "My profile",
           ]
@@ -109,10 +112,12 @@ async function showApp() {
   render(tabs[0]);
 }
 function showRequiredPasswordChange() {
-  $("#identity").innerHTML = `${esc(me.name)} <button class="secondary" id="logout">Log out</button>`;
+  $("#identity").innerHTML =
+    `${esc(me.name)} <button class="secondary" id="logout">Log out</button>`;
   $("#nav").innerHTML = "";
   $("#notice").textContent = "";
-  $("#view").innerHTML = `<div class="card password-change-card"><div class="eyebrow">ACCOUNT SECURITY</div><h1>Create your own password</h1><p>Your administrator gave you a temporary password. Change it before using the canteen system.</p><form id="requiredPasswordForm"><label>Temporary password<input name="currentPassword" type="password" autocomplete="current-password" required></label><label>New password (12+ characters)<input name="newPassword" type="password" minlength="12" autocomplete="new-password" required></label><label>Confirm new password<input name="confirmPassword" type="password" minlength="12" autocomplete="new-password" required></label><button class="full-width">Change password and continue</button></form><p id="passwordChangeError" class="error" role="alert" hidden></p></div>`;
+  $("#view").innerHTML =
+    `<div class="card password-change-card"><div class="eyebrow">ACCOUNT SECURITY</div><h1>Create your own password</h1><p>Your administrator gave you a temporary password. Change it before using the canteen system.</p><form id="requiredPasswordForm"><label>Temporary password<input name="currentPassword" type="password" autocomplete="current-password" required></label><label>New password (12+ characters)<input name="newPassword" type="password" minlength="12" autocomplete="new-password" required></label><label>Confirm new password<input name="confirmPassword" type="password" minlength="12" autocomplete="new-password" required></label><button class="full-width">Change password and continue</button></form><p id="passwordChangeError" class="error" role="alert" hidden></p></div>`;
   $("#logout").onclick = async () => {
     await request("/logout", { method: "POST" });
     location.reload();
@@ -139,6 +144,9 @@ function showRequiredPasswordChange() {
   };
 }
 async function render(tab) {
+  $("#nav")
+    .querySelectorAll("button")
+    .forEach((button) => (button.disabled = true));
   notice("");
   try {
     if (
@@ -148,6 +156,7 @@ async function render(tab) {
         "People & departments",
         "Debt monitor",
         "Collections",
+        "Corrections",
         "Weekly report",
       ].includes(tab)
     )
@@ -166,6 +175,10 @@ async function render(tab) {
     if (tab === "My profile") return profile();
   } catch (error) {
     notice(error.message, true);
+  } finally {
+    $("#nav")
+      .querySelectorAll("button")
+      .forEach((button) => (button.disabled = false));
   }
 }
 function profile() {
@@ -179,7 +192,8 @@ function profile() {
     act(async () => {
       const fields = form(event);
       const file = event.target.elements.picture.files[0];
-      if (file?.size > 250000) throw Error("Profile picture must be under 250 KB.");
+      if (file?.size > 250000)
+        throw Error("Profile picture must be under 250 KB.");
       const profilePicture = fields.removePicture
         ? ""
         : file

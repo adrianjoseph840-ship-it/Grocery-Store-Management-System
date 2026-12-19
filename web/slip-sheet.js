@@ -24,7 +24,9 @@ export async function sheetPage(view, notice, run) {
     request("/paper/slips"),
   ]);
   // Registered workers are displayed automatically; an extra blank row handles unknown names.
-  const row = (person = null) => `<tr class="sheet-entry" data-person-id="${person?.id || ""}">
+  const row = (
+    person = null,
+  ) => `<tr class="sheet-entry" data-person-id="${person?.id || ""}">
     <td class="row-number"></td>
     <td class="sheet-person-name">${person ? esc(person.name) : ""}</td>
     <td><input class="sheet-amount" aria-label="Slip amount in pesos" type="number" min="0.01" step="0.01" placeholder="0.00"></td>
@@ -38,10 +40,16 @@ export async function sheetPage(view, notice, run) {
     <div class="card"><h2>Recently saved slips</h2><div class="table-wrap"><table><thead><tr><th>Exact date</th><th>Department</th><th>Name</th><th>Amount</th></tr></thead><tbody>${slips.map((slip) => `<tr><td>${esc(slip.slip_date)}</td><td>${esc(slip.field_name)}</td><td>${esc(slip.display_name || "—")}</td><td>${pesos(slip.amount_minor)}</td></tr>`).join("") || '<tr><td colspan="4" class="muted">No slips saved yet.</td></tr>'}</tbody></table></div></div>`;
 
   const fillWorkerRows = () => {
-    const selectedField = fields.find((field) => field.id === $("#sheetFixedField").value);
-    const matches = people.filter((person) => person.field_id === selectedField.id);
+    const selectedField = fields.find(
+      (field) => field.id === $("#sheetFixedField").value,
+    );
+    const matches = people.filter(
+      (person) => person.field_id === selectedField.id,
+    );
     $("#sheetRows").innerHTML =
-      (selectedField.kind === "CASH" ? "" : matches.map((person) => row(person)).join("")) + row();
+      (selectedField.kind === "CASH"
+        ? ""
+        : matches.map((person) => row(person)).join("")) + row();
     renumber();
     updateTotal();
   };
@@ -79,6 +87,7 @@ export async function sheetPage(view, notice, run) {
     $("#sheetRows").insertAdjacentHTML("beforeend", row());
     renumber();
   };
+  let pendingSubmission;
   $("#sheetForm").onsubmit = (event) => {
     event.preventDefault();
     run(async () => {
@@ -102,12 +111,16 @@ export async function sheetPage(view, notice, run) {
         .filter(Boolean);
       if (!slipsToSave.length)
         throw new Error("Enter at least one slip amount.");
+      const payload = JSON.stringify({ slips: slipsToSave });
+      if (!pendingSubmission || pendingSubmission.payload !== payload)
+        pendingSubmission = { payload, key: crypto.randomUUID() };
       const button = $("#saveSheet");
       button.disabled = true;
       try {
         await request("/paper/slips/batch", {
           method: "POST",
-          body: JSON.stringify({ slips: slipsToSave }),
+          body: payload,
+          headers: { "Idempotency-Key": pendingSubmission.key },
         });
         await sheetPage(view, notice, run);
         const totalMinor = slipsToSave.reduce(
