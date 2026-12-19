@@ -5,3 +5,11 @@ node_modules/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+
+backups/
+
+.env.*
+!.env.example
+*.dump
+test-results/
+playwright-report/

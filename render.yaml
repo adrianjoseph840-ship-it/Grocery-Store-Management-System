@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: canteen-ledger
+    runtime: node
+    plan: free
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: DATABASE_URL
+        sync: false
+      - key: CANTEEN_ADMIN_PASSWORD
+        sync: false
