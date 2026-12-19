@@ -16,12 +16,11 @@ sales, field totals, and weekly or custom date-range income reporting.
 
 ## Stack
 
-Node.js (no runtime packages), SQLite, HTML, CSS, and JavaScript. The app runs on
-one local machine. The PostgreSQL documentation describes a future larger deployment.
+Node.js, SQLite for local use, PostgreSQL through the pg package for hosting, and HTML, CSS, and JavaScript. Run npm install before starting. npm start selects PostgreSQL when DATABASE_URL is set; otherwise it selects SQLite.
 
 ## Run locally
 
-Requires Node.js 22 or newer. Open PowerShell in this project folder. To check Node:
+Requires Node.js 22.13 or newer within major versions 22?24. Deployment uses the version in `.node-version`. Open PowerShell in this project folder. To check Node:
 
 ```powershell
 node --version
@@ -109,13 +108,7 @@ The earlier menu POS data and API remain in the database for continuity. The new
 paper-slip dashboard reports only the new paper ledger, so old sales are not counted
 twice. No existing records are deleted or automatically migrated.
 
-The runtime stores transactions in SQLite using atomic writes; `docs/schema.sql` is a
-PostgreSQL reference for a later deployment migration. The local server binds to
-`127.0.0.1` and is intended for one machine or a trusted local pilot. Public hosting,
-multi-terminal concurrency, backups, self-service password reset, full approval workflows, and
-partial refunds require further work before production use. Sale voids require an
-admin, an open admin drawer for cash refunds, and no later buyer payment when debt is
-involved; this conservative rule avoids allocating repayments to the wrong charge.
+Local development uses SQLite on 127.0.0.1. The hosted paper-slip release uses PostgreSQL with verified TLS, atomic writes, role checks, duplicate-submission protection, and locked collection balances. Backups and recovery are documented in [deployment.md](docs/deployment.md). The earlier menu POS remains local-only; its legacy debt must be reconciled before migration. Self-service password recovery and partial POS refunds are outside the paper-slip release.
 
 ## Financial invariants
 
@@ -125,7 +118,20 @@ involved; this conservative rule avoids allocating repayments to the wrong charg
 3. Every financial write is atomic, idempotent, and attributed to an actor.
 4. Debt balances are derived from posted ledger entries; cached balances are only
    an optimization.
-5. Closing reports use the canteen's configured business timezone and immutable
-   shift snapshots.
+5. Paper reports use exact business dates; corrections appear on their recorded reversal date.
 
 
+
+## Buyer statements
+
+An admin can open People & departments and choose Link buyer beside a person. Enter the buyer login username and confirm. The permanent account ID links that person's existing and future named slips and collections to their statement. Linking is permanent through the UI; verify the identity carefully. Free-text slip names are not automatically linked. People with slip history cannot be deleted. Staff continue to see their own records.
+
+## Backups and tests
+
+Run `npm run backup` for a consistent local SQLite backup. See docs/deployment.md for hosted backup and restore instructions. Set TEST_DATABASE_URL to a disposable PostgreSQL database to include the PostgreSQL integration test in `npm test`. The test creates and removes its own schema.
+
+Admins can reverse their own incorrect entries in **Corrections**. Reversals retain originals and affect reports on their correction date. Reverse collections before reversing the underlying slip. Download report CSVs from Weekly report.
+
+## Deployment release
+
+Use the included `render.yaml` Blueprint and follow [deployment.md](docs/deployment.md). Production requires PostgreSQL and verified TLS. Full release checks run with `npm run verify:release` and a disposable TEST_DATABASE_URL; browser checks cover desktop and phone layouts.

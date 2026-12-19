@@ -1,3 +1,5 @@
+> For hosting, npm start selects PostgreSQL when DATABASE_URL is set. The account scripts described below operate on local SQLite only. Manage hosted accounts through the admin Accounts screen.
+
 # Active account database
 
 The running app stores accounts in `data/canteen.sqlite`, or in the folder named by

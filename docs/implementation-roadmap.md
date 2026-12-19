@@ -1,61 +1,25 @@
-# Implementation Roadmap
+# Release checklist
 
-> The current application uses the paper-slip workflow in
-> [Paper slip workflow](paper-workflow.md). This earlier POS roadmap is retained as
-> background rather than a description of the main dashboard.
+The release centers on paper slips, collections, staff-owned records, buyer statements,
+guard status lookup and date-range reporting. The older menu POS is local-only.
 
-## Phase 0 — Confirm business rules
+Implemented: SQLite and PostgreSQL paper workflows, explicit permanent buyer links,
+role checks, first-login password changes, atomic batches, duplicate-submission locks,
+collection balance locks, admin reversal history, CSV reports, PWA shell, SQLite
+snapshot backups and PostgreSQL backup/restore instructions.
 
-Agree on currency/timezone, tier limits, debt eligibility, settlement approval,
-overpayments, due dates, guard-visible data, void/refund authority, retention, and who
-may import paper debt. Collect sample paper sheets and expected closing reports.
+Validation: `npm run verify:release` with TEST_DATABASE_URL runs syntax checks, 15 automated tests and two desktop/mobile browser scenarios. Coverage includes financial totals, concurrent collections, lost-response retries, role privacy, linked buyer statements, dated reversals, migration, and PostgreSQL backup/restore.
 
-## Phase 1 — Foundation
+Before deployment:
 
-1. Create monorepo, local Docker services, migrations, seeds, CI, and environments.
-2. Implement authentication, sessions, roles/permissions, users, sections, and tiers.
-3. Add structured errors, request IDs, idempotency storage, audit middleware, backups,
-   monitoring, and test fixtures.
+1. Read deployment.md and configure database TLS and application secrets.
+2. Back up existing records; reconcile legacy POS debt before migration.
+3. Deploy to staging and test desktop and phone workflows, including installation.
+4. Create separate staff accounts. Staff records remain private to their owner.
+5. Link buyer identities carefully and verify statements against paper records.
+6. Restore a backup into a separate database and compare totals.
+7. Run a small pilot and reconcile daily before broad rollout.
 
-Exit criterion: role boundaries are covered by API integration tests.
-
-## Phase 2 — Catalog and cash POS
-
-1. Menu administration and server-authoritative price snapshots.
-2. Drawer opening, cash checkout, receipts, cash movement, and closing counts.
-3. Cash reconciliation and daily reports.
-
-Exit criterion: automated tests prove expected cash and variance from a known shift.
-
-## Phase 3 — Debt ledger
-
-1. Buyer lookup, tier limits, restrictions, charges, partial settlements, allocations.
-2. Paper-debt staging/import with references, duplicate checks, evidence, and approval.
-3. Reversal workflows, statements, aging, and section snapshots.
-
-Exit criterion: concurrent purchases cannot exceed a locked buyer's credit limit, and
-ledger totals reconcile exactly from source entries.
-
-## Phase 4 — Role portals and reporting
-
-Build guard verification, buyer self-service, admin analytics, exports, approval inbox,
-weekly/monthly closures, and section breakdowns. Add privacy and accessibility review.
-
-## Phase 5 — Pilot and migration
-
-1. Run a small section and one drawer in parallel with paper records.
-2. Compare each day's cash, digital/prepaid totals, debt charges, and settlements.
-3. Resolve differences with documented reversing entries—not database edits.
-4. Train users, establish incident/backup procedures, then migrate sections in batches.
-
-## Minimum test matrix
-
-- Exact cash, change, split cash/debt, debt-only, and prepaid-only checkout.
-- At-limit, over-limit, suspended, restricted, and concurrent buyer attempts.
-- Partial/full payment, oldest-first allocation, reversal, rejected approval, duplicate
-  idempotency request, paper-import duplication, and historical section transfer.
-- Drawer close with exact count, shortage, overage, refund, payout, and debt payment.
-- Permission tests for every role and cross-buyer access attempt.
-- Financial property tests: tender sum equals total; posted ledger sum equals balance;
-  drawer movements equal expected cash; reversal pairs net to zero.
-
+Self-service password recovery, cross-staff financial corrections, offline financial
+writes and automatic payroll integration are outside this release. Account recovery
+uses an administrator. Financial writes require a network connection.
