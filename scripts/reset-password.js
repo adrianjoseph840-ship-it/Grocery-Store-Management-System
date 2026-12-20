@@ -5,7 +5,7 @@ import { stdin, stdout } from "node:process";
 import { join } from "node:path";
 
 const terminal = createInterface({ input: stdin, output: stdout });
-try {
+try {  
   const username = (await terminal.question("Account username: ")).trim();
   const password = await terminal.question("New temporary password (12+ characters): ");
   const confirmation = await terminal.question("Enter the new password again: ");
