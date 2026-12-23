@@ -28,7 +28,7 @@ export async function renderPaperPage(tab, view, notice, role) {
   const run = async (action) => {
     if (busy) return;
     busy = true;
-    const navigation = [...document.querySelectorAll("#nav button")];
+    const navigation = [...document.querySelectorAll("#nav button, #mobileNav button")];
     navigation.forEach((button) => (button.disabled = true));
     try {
       await action();
@@ -102,7 +102,31 @@ function bindPeriod(view, id, render, onError, loadReport = true) {
 }
 
 async function dashboard(view, notice) {
-  view.innerHTML = `<div class="page-head"><div><h1>Dashboard</h1><p>Monitor purchases, weekly payments and outstanding credit for your recorded slips.</p></div><div class="directory-actions"><button data-go="Paper slips">Record purchases</button><button class="secondary" data-go="Collections">Weekly settlement</button></div></div>
+  view.innerHTML = `<div class="page-head dashboard-head">
+  <div>
+    <div class="eyebrow">FINANCIAL OVERVIEW</div>
+    <h1>Dashboard</h1>
+    <p>Monitor purchases, payments and outstanding credit.</p>
+  </div>
+</div>
+<section class="dashboard-actions" aria-label="Quick actions">
+  <button type="button" data-go="Paper slips">
+    <strong>Record purchases</strong>
+    <small>Enter daily paper slips</small>
+  </button>
+  <button type="button" class="secondary" data-go="Collections">
+    <strong>Weekly settlement</strong>
+    <small>Record employee payments</small>
+  </button>
+  <button type="button" class="secondary" data-go="People &amp; departments">
+    <strong>Employees</strong>
+    <small>People and departments</small>
+  </button>
+  <button type="button" class="secondary" data-go="Weekly report">
+    <strong>View reports</strong>
+    <small>Review financial records</small>
+  </button>
+</section>
     ${periodControls("dashboardPeriod")}<div id="dashboardContent" aria-live="polite" class="loading-panel">Loading financial overview…</div>`;
   view
     .querySelectorAll("[data-go]")
@@ -569,7 +593,7 @@ async function collectionsPage(view, notice, run) {
     const key = slip.person_id || slip.id;
     overall.set(key, (overall.get(key) || 0) + remaining(slip));
   }
-  view.innerHTML = `<div class="page-head"><div><h1>Weekly settlement</h1><p>Current balances. Purchases this week: ${esc(start)} through ${esc(end)}. Payments may be recorded on any day.</p></div></div>${periodControls("settlementPeriod", end)}<label><input id="settlementUseDates" type="checkbox">Filter by purchase dates (leave off to include carried-forward debt)</label><div class="grid paper-kpis" id="settlementTotals"></div><div class="card"><div class="inline"><label>Search employee or item<input id="settlementSearch" type="search"></label><label>Purchase department<select id="settlementDepartment"><option value="">All departments</option>${[...new Map(slips.map((s) => [s.field_id, s.field_name]))].map(([id, name]) => `<option value="${esc(id)}">${esc(name)}</option>`).join("")}</select></label><label>Payment status<select id="settlementStatus"><option value="OPEN">Unpaid and partially paid</option><option value="ALL">All active slips</option><option value="PAID">Fully paid</option><option value="PARTIAL">Partially paid</option></select></label></div><p id="settlementCount"></p><div id="collectionRows"></div><p class="muted">Filtered subtotals reflect the visible slips. Overall employee balances include all active slips, including future-dated purchases. Free-text slips remain unassigned. Reversed records are available in correction history. Use Financial reports for historical as-of balances.</p></div><div id="collectionEditor"></div>`;
+  view.innerHTML = `<div class="page-head settlement-page-head"><div><div class="eyebrow">PAYMENT MANAGEMENT</div><h1>Weekly settlement</h1><p>Current balances. Purchases this week: ${esc(start)} through ${esc(end)}. Payments may be recorded on any day.</p></div></div>${periodControls("settlementPeriod", end)}<label class="settlement-date-toggle"><input id="settlementUseDates" type="checkbox">Filter by purchase dates (leave off to include carried-forward debt)</label><div class="grid paper-kpis" id="settlementTotals"></div><div class="card settlement-workspace"><h2>Find outstanding purchases</h2><div class="inline settlement-filters"><label>Search employee or item<input id="settlementSearch" type="search" placeholder="Name, employee code or item" autocomplete="off"></label><label>Purchase department<select id="settlementDepartment"><option value="">All departments</option>${[...new Map(slips.map((s) => [s.field_id, s.field_name]))].map(([id, name]) => `<option value="${esc(id)}">${esc(name)}</option>`).join("")}</select></label><label>Payment status<select id="settlementStatus"><option value="OPEN">Unpaid and partially paid</option><option value="ALL">All active slips</option><option value="PAID">Fully paid</option><option value="PARTIAL">Partially paid</option></select></label></div><p id="settlementCount" role="status"></p><div id="collectionRows"></div><p class="muted">Filtered subtotals reflect the visible slips. Overall employee balances include all active slips, including future-dated purchases. Free-text slips remain unassigned. Reversed records are available in correction history. Use Financial reports for historical as-of balances.</p></div><div id="collectionEditor"></div>`;
   const filterSettlement = () => {
     const query = view
       .querySelector("#settlementSearch")
@@ -654,7 +678,7 @@ async function collectionsPage(view, notice, run) {
               .sort((a, b) => a.slip_date.localeCompare(b.slip_date))
               .map(
                 (s) =>
-                  `<div class="slip-row"><div><strong>${esc(s.slip_date)}</strong><div class="muted">${esc(s.field_name)} · ${s.slip_date < start ? "Earlier purchase" : s.slip_date > end ? "Future-dated purchase" : "This week's purchase"} · ${remaining(s) === 0 ? "Fully paid" : s.collected_minor > 0 ? "Partially paid" : "Unpaid"}</div><div>${esc(s.item_description ?? "")}</div><div class="muted">Original ${pesos(s.amount_minor)} · Collected ${pesos(s.collected_minor)} · Remaining ${pesos(remaining(s))}</div></div>${remaining(s) > 0 ? `<button class="secondary" data-collect="${esc(s.id)}">Collect</button>` : ""}</div>`,
+                  `<div class="slip-row"><div><strong>${esc(s.slip_date)}</strong><div class="muted">${esc(s.field_name)} · ${s.slip_date < start ? "Earlier purchase" : s.slip_date > end ? "Future-dated purchase" : "This week's purchase"} · ${remaining(s) === 0 ? "Fully paid" : s.collected_minor > 0 ? "Partially paid" : "Unpaid"}</div><div>${esc(s.item_description ?? "")}</div><div class="settlement-slip-amounts"><div><small>Original</small><strong>${pesos(s.amount_minor)}</strong></div><div><small>Collected</small><strong>${pesos(s.collected_minor)}</strong></div><div class="settlement-remaining"><small>Remaining</small><strong>${pesos(remaining(s))}</strong></div></div></div>${remaining(s) > 0 ? `<button class="secondary" data-collect="${esc(s.id)}">Collect</button>` : ""}</div>`,
               )
               .join("")}</section>`,
         )
@@ -676,7 +700,7 @@ async function collectionsPage(view, notice, run) {
             );
           const slip = slips.find((s) => s.id === button.dataset.collect);
           $("#collectionEditor").innerHTML =
-            `<div class="card"><h2>Collect from ${esc(slip.display_name || "Unnamed slip")}</h2><p class="record-identity">${slip.person_id ? "Employee ID: " + esc(slip.person_id) : "Unassigned handwritten slip"} · Original purchase ${esc(slip.slip_date)} · ${esc(slip.field_name)}</p><p>Remaining on this slip: <strong>${pesos(slip.amount_minor - slip.collected_minor)}</strong></p><form id="collectForm"><label>Amount (₱)<input name="amount" type="number" min=".01" max="${((slip.amount_minor - slip.collected_minor) / 100).toFixed(2)}" step=".01" value="${((slip.amount_minor - slip.collected_minor) / 100).toFixed(2)}" required></label><label>Method<select name="method"><option value="PAYROLL">Payroll deduction</option><option value="CASH">Cash payment</option></select></label><label>Collection date<input name="collectionDate" type="date" value="${today()}" required></label><label>Reference (optional)<input name="reference" placeholder="Payroll batch or receipt"></label><div class="directory-actions"><button>Record collection</button><button id="payFull" type="button" class="secondary">Use full remaining amount</button></div><p class="muted">A smaller amount records a partial payment against this original slip.</p></form><button id="resolveCollection" type="button" class="secondary" hidden>Resolve save status</button></div>`;
+            `<div class="card settlement-editor"><div class="eyebrow">RECORD PAYMENT</div><h2>Collect from ${esc(slip.display_name || "Unnamed slip")}</h2><p class="record-identity">${slip.person_id ? "Employee ID: " + esc(slip.person_id) : "Unassigned handwritten slip"} · Original purchase ${esc(slip.slip_date)} · ${esc(slip.field_name)}</p><div class="settlement-balance"><span>Remaining on this slip</span><strong>${pesos(slip.amount_minor - slip.collected_minor)}</strong></div><form id="collectForm"><label class="settlement-amount">Amount (₱)<input name="amount" type="number" min=".01" max="${((slip.amount_minor - slip.collected_minor) / 100).toFixed(2)}" step=".01" value="${((slip.amount_minor - slip.collected_minor) / 100).toFixed(2)}" required></label><label>Method<select name="method"><option value="PAYROLL">Payroll deduction</option><option value="CASH">Cash payment</option></select></label><label>Collection date<input name="collectionDate" type="date" value="${today()}" required></label><label>Reference (optional)<input name="reference" placeholder="Payroll batch or receipt"></label><div class="directory-actions"><button>Record collection</button><button id="payFull" type="button" class="secondary">Use full remaining amount</button></div><p class="muted">A smaller amount records a partial payment against this original slip.</p></form><button id="resolveCollection" type="button" class="secondary" hidden>Resolve save status</button></div>`;
           $("#collectionEditor").scrollIntoView({
             behavior: "smooth",
             block: "start",
