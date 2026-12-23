@@ -5,12 +5,18 @@ import { stdin, stdout } from "node:process";
 import { join } from "node:path";
 
 const terminal = createInterface({ input: stdin, output: stdout });
-try {  
+try {
   const username = (await terminal.question("Account username: ")).trim();
-  const password = await terminal.question("New temporary password (12+ characters): ");
-  const confirmation = await terminal.question("Enter the new password again: ");
+  const password = await terminal.question(
+    "New temporary password (12+ characters): ",
+  );
+  const confirmation = await terminal.question(
+    "Enter the new password again: ",
+  );
   if (!username || password.length < 12)
-    throw new Error("Enter a username and a password of at least 12 characters.");
+    throw new Error(
+      "Enter a username and a password of at least 12 characters.",
+    );
   if (password !== confirmation) throw new Error("The passwords do not match.");
 
   const dataDir = process.env.CANTEEN_DATA_DIR || join(process.cwd(), "data");
@@ -41,7 +47,9 @@ try {
       db.exec("ROLLBACK");
       throw error;
     }
-    console.log(`Password reset for ${account.username}. You can now log in with the password you entered.`);
+    console.log(
+      `Password reset for ${account.username}. You can now log in with the password you entered.`,
+    );
   } finally {
     db.close();
   }
