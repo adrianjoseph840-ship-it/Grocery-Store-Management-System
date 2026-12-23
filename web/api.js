@@ -12,7 +12,7 @@ export async function request(path, options = {}, fetcher = fetch) {
     response = await fetcher(`/api${path}`, { ...options, headers });
   } catch {
     throw new Error(
-      "Cannot connect to the canteen server. Check that node src/server.js is running.",
+      "Connection unavailable. Check your connection and try loading the page again. If you were saving a financial entry, use Resolve save status before entering a replacement.",
     );
   }
 
@@ -38,7 +38,7 @@ export async function request(path, options = {}, fetcher = fetch) {
         "This page is not connected to the Canteen API. Run 'node src/server.js' and open http://127.0.0.1:3000/.",
       );
     throw new Error(
-      `Server returned an invalid response (HTTP ${response.status}). Refresh and try again.`,
+      `Server returned an invalid response (HTTP ${response.status}). For a financial save, check its status before retrying.`,
     );
   }
   if (!response.ok) {
