@@ -50,6 +50,8 @@ test(
           fieldId: field.id,
           amountMinor: 10000,
           slipDate: "2026-12-01",
+          itemDescription: "Rice and chicken",
+          reference: "paper slip 01",
         },
         "source-admin",
         "migration-slip-001",
@@ -73,6 +75,14 @@ test(
         },
         "source-admin",
       );
+      paper.cancelSubmission(
+        {
+          operation: "BATCH",
+          key: "migration-cancel-key",
+          reason: "Cancelled before migration",
+        },
+        "source-admin",
+      );
       await initializeSchema(target);
       await target.query(
         "INSERT INTO users(id,name,username,password_hash,role) VALUES('hosted-admin','Hosted Admin','admin','keep-hosted-password','ADMIN')",
@@ -93,6 +103,22 @@ test(
         assert.equal(result.status, 0, result.stderr);
       }
       const check = async () => {
+        const cancellation = (
+          await target.query("SELECT * FROM financial_cancellations")
+        ).rows;
+        assert.equal(cancellation.length, 1);
+        assert.equal(cancellation[0].actor_id, "hosted-admin");
+        assert.equal(
+          cancellation[0].request_key,
+          "hosted-admin:/api/paper/slips/batch:migration-cancel-key",
+        );
+        assert.equal(cancellation[0].reason, "Cancelled before migration");
+        assert.equal(
+          (await target.query("SELECT count(*)::int n FROM financial_requests"))
+            .rows[0].n,
+          2,
+        );
+
         assert.equal(
           (
             await target.query(
@@ -105,6 +131,16 @@ test(
           (await target.query("SELECT recorded_by FROM paper_slips")).rows[0]
             .recorded_by,
           "hosted-admin",
+        );
+        assert.equal(
+          (await target.query("SELECT item_description FROM paper_slips"))
+            .rows[0].item_description,
+          "Rice and chicken",
+        );
+        assert.equal(
+          (await target.query("SELECT reference FROM paper_slips")).rows[0]
+            .reference,
+          "paper slip 01",
         );
         assert.equal(
           (await target.query("SELECT buyer_id FROM paper_people")).rows[0]

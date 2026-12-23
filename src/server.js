@@ -24,7 +24,11 @@ const dataDir = process.env.CANTEEN_DATA_DIR || join(process.cwd(), "data");
 const secureCookie = process.env.COOKIE_SECURE === "1";
 mkdirSync(dataDir, { recursive: true });
 const db = new DatabaseSync(join(dataDir, "canteen.sqlite"));
-db.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;");
+// A second local writer may briefly hold the ledger transaction. Wait rather
+// than turning ordinary contention into a failed financial/recovery request.
+db.exec(
+  "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;",
+);
 db.exec(`
 CREATE TABLE IF NOT EXISTS sections(id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, name TEXT NOT NULL, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('ADMIN','CASHIER','GUARD','BUYER')), section_id TEXT REFERENCES sections(id), credit_limit INTEGER NOT NULL DEFAULT 0, credit_allowed INTEGER NOT NULL DEFAULT 0, restricted INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1);
@@ -278,6 +282,30 @@ async function api(req, res, path) {
     throw appError("Change your temporary password before continuing", 403);
   // The paper workflow is intentionally separate from the older menu POS routes.
   if (path.startsWith("/api/paper/")) {
+    if (method === "POST" && path === "/api/paper/submission-cancel") {
+      roles(user, "ADMIN", "CASHIER");
+      return json(res, 200, paper.cancelSubmission(await body(req), user.id));
+    }
+    if (
+      method === "GET" &&
+      /^\/api\/paper\/people\/[^/]+\/ledger$/.test(path)
+    ) {
+      roles(user, "ADMIN", "CASHIER");
+      return json(res, 200, paper.employeeLedger(path.split("/")[4], user.id));
+    }
+    if (method === "GET" && path === "/api/paper/submission-status") {
+      roles(user, "ADMIN", "CASHIER");
+      const query = new URL(req.url, "http://localhost").searchParams;
+      return json(
+        res,
+        200,
+        paper.submissionStatus(
+          user.id,
+          query.get("operation"),
+          query.get("key"),
+        ),
+      );
+    }
     if (method === "PUT" && /^\/api\/paper\/people\/[^/]+\/buyer$/.test(path)) {
       roles(user, "ADMIN");
       const input = await body(req);
@@ -367,7 +395,12 @@ async function api(req, res, path) {
       return json(
         res,
         201,
-        paper.addSlips(input.slips, user.id, req.headers["idempotency-key"]),
+        paper.addSlips(
+          input.slips,
+          user.id,
+          req.headers["idempotency-key"],
+          input,
+        ),
       );
     }
     if (method === "POST" && path === "/api/paper/collections") {
@@ -1054,6 +1087,8 @@ const server = http.createServer(async (req, res) => {
         "api.js",
         "paper-ui.js",
         "slip-sheet.js",
+        "date-ranges.js",
+        "submission-recovery.js",
         "style.css",
         "theme.css",
         "paper.css",
@@ -1075,15 +1110,27 @@ const server = http.createServer(async (req, res) => {
     };
     res.writeHead(200, {
       "content-type": mime[extname(file)],
+      "cache-control": "no-cache",
       "x-content-type-options": "nosniff",
     });
     res.end(readFileSync(join(webRoot, file)));
   } catch (error) {
-    const status = Number.isInteger(error.code) ? error.code : 500;
+    const status = Number.isInteger(error.code)
+      ? error.code
+      : [5, 6].includes(error.errcode)
+        ? 503
+        : [1555, 2067].includes(error.errcode)
+          ? 409
+          : 500;
     // A handler can fail after sending headers; avoid writing a second response.
     if (!res.headersSent)
       json(res, status, {
-        error: status === 500 ? "Internal server error" : error.message,
+        error:
+          status === 500
+            ? "Internal server error"
+            : status === 503
+              ? "Database is busy. Retry the same submission or use Resolve save status."
+              : error.message,
       });
     if (status === 500) console.error(error);
   }

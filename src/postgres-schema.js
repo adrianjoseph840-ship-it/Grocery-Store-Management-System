@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS users(
   active integer NOT NULL DEFAULT 1, must_change_password integer NOT NULL DEFAULT 0,
   profile_details text NOT NULL DEFAULT '', profile_picture text NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS financial_cancellations(request_key text PRIMARY KEY, actor_id text NOT NULL REFERENCES users(id), reason text NOT NULL, created_at text NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions(token_hash text PRIMARY KEY, user_id text NOT NULL REFERENCES users(id), expires_at bigint NOT NULL);
 CREATE INDEX IF NOT EXISTS sessions_expiry_idx ON sessions(expires_at);
 CREATE TABLE IF NOT EXISTS audit(id text PRIMARY KEY, actor_id text REFERENCES users(id), action text NOT NULL, subject_id text, details text, created_at text NOT NULL);
@@ -28,7 +29,7 @@ CREATE TABLE IF NOT EXISTS paper_people(
 CREATE TABLE IF NOT EXISTS paper_slips(
   id text PRIMARY KEY, person_id text REFERENCES paper_people(id), field_id text NOT NULL REFERENCES paper_fields(id),
   amount_minor integer NOT NULL CHECK(amount_minor>0), slip_date text NOT NULL, reference text,
-  recorded_by text NOT NULL REFERENCES users(id), created_at text NOT NULL, request_key text NOT NULL UNIQUE, person_name text
+  recorded_by text NOT NULL REFERENCES users(id), created_at text NOT NULL, request_key text NOT NULL UNIQUE, person_name text, item_description text
 );
 CREATE TABLE IF NOT EXISTS paper_collections(
   id text PRIMARY KEY, slip_id text NOT NULL REFERENCES paper_slips(id), amount_minor integer NOT NULL CHECK(amount_minor>0),
@@ -36,6 +37,8 @@ CREATE TABLE IF NOT EXISTS paper_collections(
   recorded_by text NOT NULL REFERENCES users(id), created_at text NOT NULL, request_key text NOT NULL UNIQUE
 );
 ALTER TABLE paper_people ADD COLUMN IF NOT EXISTS buyer_id text REFERENCES users(id);
+ALTER TABLE paper_slips ADD COLUMN IF NOT EXISTS person_name text;
+ALTER TABLE paper_slips ADD COLUMN IF NOT EXISTS item_description text;
 CREATE UNIQUE INDEX IF NOT EXISTS users_username_ci_idx ON users(lower(username));
 CREATE UNIQUE INDEX IF NOT EXISTS paper_fields_name_ci_idx ON paper_fields(lower(name));
 CREATE INDEX IF NOT EXISTS paper_people_buyer_idx ON paper_people(buyer_id);
@@ -45,6 +48,7 @@ CREATE INDEX IF NOT EXISTS paper_collections_slip_idx ON paper_collections(slip_
     // Direct database clients use the owner role. Browser-facing Supabase APIs have no policies.
     for (const table of [
       "financial_requests",
+      "financial_cancellations",
       "sections",
       "users",
       "sessions",
