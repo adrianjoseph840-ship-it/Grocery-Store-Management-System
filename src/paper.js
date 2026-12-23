@@ -1,9 +1,18 @@
 import { randomUUID } from "node:crypto";
+import { text } from "./http-utils.js";
+import { isDeepStrictEqual } from "node:util";
+import {
+  itemDescription as validateDescription,
+  submissionIdentity,
+  cancellationReason,
+} from "./paper-contract.js";
 
 /** Paper-slip ledger. It lives beside the older POS tables so existing data survives. */
 export function createPaperService(db, { audit, transactional, appError }) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS paper_voids(record_id TEXT PRIMARY KEY, record_type TEXT NOT NULL CHECK(record_type IN ('SLIP','COLLECTION')), void_date TEXT NOT NULL, reason TEXT NOT NULL, actor_id TEXT NOT NULL REFERENCES users(id), created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS financial_requests(request_key TEXT PRIMARY KEY, payload TEXT NOT NULL, result TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS financial_cancellations(request_key TEXT PRIMARY KEY, actor_id TEXT NOT NULL REFERENCES users(id), reason TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS paper_fields (
       id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE,
       kind TEXT NOT NULL CHECK(kind IN ('CREDIT','CASH')), created_at TEXT NOT NULL
@@ -16,7 +25,8 @@ CREATE TABLE IF NOT EXISTS paper_fields (
       id TEXT PRIMARY KEY, person_id TEXT REFERENCES paper_people(id),
       field_id TEXT NOT NULL REFERENCES paper_fields(id), amount_minor INTEGER NOT NULL CHECK(amount_minor > 0),
       slip_date TEXT NOT NULL, reference TEXT, recorded_by TEXT NOT NULL REFERENCES users(id),
-      created_at TEXT NOT NULL, request_key TEXT NOT NULL UNIQUE, person_name TEXT
+      created_at TEXT NOT NULL, request_key TEXT NOT NULL UNIQUE, person_name TEXT,
+      item_description TEXT
     );
     CREATE TABLE IF NOT EXISTS paper_collections (
       id TEXT PRIMARY KEY, slip_id TEXT NOT NULL REFERENCES paper_slips(id),
@@ -36,6 +46,14 @@ CREATE TABLE IF NOT EXISTS paper_fields (
       .some((column) => column.name === "person_name")
   )
     db.exec("ALTER TABLE paper_slips ADD COLUMN person_name TEXT");
+  // Additive migration: existing slips retain their original financial values.
+  if (
+    !db
+      .prepare("PRAGMA table_info(paper_slips)")
+      .all()
+      .some((column) => column.name === "item_description")
+  )
+    db.exec("ALTER TABLE paper_slips ADD COLUMN item_description TEXT");
   if (
     !db
       .prepare("PRAGMA table_info(paper_people)")
@@ -45,17 +63,7 @@ CREATE TABLE IF NOT EXISTS paper_fields (
     db.exec(
       "ALTER TABLE paper_people ADD COLUMN owner_id TEXT REFERENCES users(id)",
     );
-    const existingOwner =
-      db
-        .prepare(
-          "SELECT id FROM users WHERE username='admin' COLLATE NOCASE LIMIT 1",
-        )
-        .get()?.id ||
-      db.prepare("SELECT id FROM users ORDER BY rowid LIMIT 1").get()?.id;
-    if (existingOwner)
-      db.prepare(
-        "UPDATE paper_people SET owner_id=? WHERE owner_id IS NULL",
-      ).run(existingOwner);
+    // NULL owner remains unresolved; attribution requires explicit reconciliation.
   }
   db.exec(
     "CREATE INDEX IF NOT EXISTS paper_people_owner_idx ON paper_people(owner_id,field_id,name)",
@@ -73,10 +81,10 @@ CREATE TABLE IF NOT EXISTS paper_fields (
   function buyerLedger(buyerId) {
     return db
       .prepare(
-        `SELECT s.id,s.amount_minor amount,'PAPER_SLIP' type,s.reference,s.created_at FROM paper_slips s JOIN paper_people p ON p.id=s.person_id JOIN paper_fields f ON f.id=s.field_id WHERE p.buyer_id=? AND f.kind='CREDIT'
-      UNION ALL SELECT c.id,-c.amount_minor amount,'PAYMENT' type,c.reference,c.created_at FROM paper_collections c JOIN paper_slips s ON s.id=c.slip_id JOIN paper_people p ON p.id=s.person_id WHERE p.buyer_id=?
- UNION ALL SELECT v.record_id,-s.amount_minor,'SLIP_REVERSAL',v.reason,v.created_at FROM paper_voids v JOIN paper_slips s ON s.id=v.record_id JOIN paper_people p ON p.id=s.person_id WHERE p.buyer_id=? AND v.record_type='SLIP'
- UNION ALL SELECT v.record_id,c.amount_minor,'PAYMENT_REVERSAL',v.reason,v.created_at FROM paper_voids v JOIN paper_collections c ON c.id=v.record_id JOIN paper_slips s ON s.id=c.slip_id JOIN paper_people p ON p.id=s.person_id WHERE p.buyer_id=? AND v.record_type='COLLECTION'
+        `SELECT s.id,s.amount_minor amount,'PAPER_SLIP' type,s.reference,s.created_at,s.item_description,s.slip_date transaction_date FROM paper_slips s JOIN paper_people p ON p.id=s.person_id JOIN paper_fields f ON f.id=s.field_id WHERE p.buyer_id=? AND f.kind='CREDIT'
+      UNION ALL SELECT c.id,-c.amount_minor amount,'PAYMENT' type,c.reference,c.created_at,NULL,c.collection_date FROM paper_collections c JOIN paper_slips s ON s.id=c.slip_id JOIN paper_people p ON p.id=s.person_id WHERE p.buyer_id=?
+ UNION ALL SELECT v.record_id,-s.amount_minor,'SLIP_REVERSAL',v.reason,v.created_at,NULL,v.void_date FROM paper_voids v JOIN paper_slips s ON s.id=v.record_id JOIN paper_people p ON p.id=s.person_id WHERE p.buyer_id=? AND v.record_type='SLIP'
+ UNION ALL SELECT v.record_id,c.amount_minor,'PAYMENT_REVERSAL',v.reason,v.created_at,NULL,v.void_date FROM paper_voids v JOIN paper_collections c ON c.id=v.record_id JOIN paper_slips s ON s.id=c.slip_id JOIN paper_people p ON p.id=s.person_id WHERE p.buyer_id=? AND v.record_type='COLLECTION'
  ORDER BY 5 DESC`,
       )
       .all(buyerId, buyerId, buyerId, buyerId);
@@ -125,7 +133,7 @@ CREATE TABLE IF NOT EXISTS paper_fields (
     return value;
   };
   const amount = (value) => {
-    if (!Number.isSafeInteger(value) || value <= 0)
+    if (!Number.isSafeInteger(value) || value <= 0 || value > 2147483647)
       throw appError("Amount must be positive centavos");
     return value;
   };
@@ -213,9 +221,9 @@ CREATE TABLE IF NOT EXISTS paper_fields (
       .prepare(
         `SELECT p.*,f.name field_name,
         COALESCE((SELECT SUM(s.amount_minor) FROM paper_slips s
-          WHERE NOT EXISTS(SELECT 1 FROM paper_voids v WHERE v.record_id=s.id) AND s.recorded_by=p.owner_id AND (s.person_id=p.id OR (s.person_id IS NULL AND s.person_name=p.name COLLATE NOCASE AND s.field_id=p.field_id))),0) -
+          WHERE NOT EXISTS(SELECT 1 FROM paper_voids v WHERE v.record_id=s.id) AND s.recorded_by=p.owner_id AND s.person_id=p.id),0) -
         COALESCE((SELECT SUM(c.amount_minor) FROM paper_collections c JOIN paper_slips s ON s.id=c.slip_id
-          WHERE NOT EXISTS(SELECT 1 FROM paper_voids v WHERE v.record_id=c.id) AND NOT EXISTS(SELECT 1 FROM paper_voids v WHERE v.record_id=s.id) AND s.recorded_by=p.owner_id AND (s.person_id=p.id OR (s.person_id IS NULL AND s.person_name=p.name COLLATE NOCASE AND s.field_id=p.field_id))),0) outstanding_minor
+          WHERE NOT EXISTS(SELECT 1 FROM paper_voids v WHERE v.record_id=c.id) AND NOT EXISTS(SELECT 1 FROM paper_voids v WHERE v.record_id=s.id) AND s.recorded_by=p.owner_id AND s.person_id=p.id),0) outstanding_minor
         FROM paper_people p JOIN paper_fields f ON f.id=p.field_id
         WHERE p.owner_id=?
         ORDER BY f.name,p.name`,
@@ -304,7 +312,7 @@ CREATE TABLE IF NOT EXISTS paper_fields (
   function listSlips(owner) {
     return db
       .prepare(
-        `SELECT s.*,f.name field_name,f.kind field_kind,COALESCE(s.person_name,p.name) display_name,
+        `SELECT s.*,f.name field_name,f.kind field_kind,COALESCE(s.person_name,p.name) display_name,p.name current_person_name,p.employee_code employee_code,p.field_id current_field_id,
       COALESCE((SELECT SUM(c.amount_minor) FROM paper_collections c WHERE c.slip_id=s.id AND NOT EXISTS(SELECT 1 FROM paper_voids v WHERE v.record_id=c.id)),0) collected_minor
       FROM paper_slips s JOIN paper_fields f ON f.id=s.field_id
       LEFT JOIN paper_people p ON p.id=s.person_id
@@ -313,10 +321,137 @@ CREATE TABLE IF NOT EXISTS paper_fields (
       )
       .all(owner);
   }
-  function addSlip(input, actor, requestKey) {
-    return transactional(() => insertSlip(input, actor, requestKey));
+  function financialRequest(actor, operation, input, requestKey, work) {
+    const identity = submissionIdentity(actor, operation, requestKey);
+    return transactional(() => {
+      const previous = db
+        .prepare(
+          "SELECT payload,result FROM financial_requests WHERE request_key=?",
+        )
+        .get(identity);
+      if (previous) {
+        if (!isDeepStrictEqual(JSON.parse(previous.payload), input))
+          throw appError(
+            "This submission key was already used for different data",
+            409,
+          );
+        return JSON.parse(previous.result);
+      }
+      if (
+        db
+          .prepare("SELECT 1 FROM financial_cancellations WHERE request_key=?")
+          .get(identity)
+      )
+        throw appError(
+          "This submission identity was cancelled. Resolve recovery before starting a new submission.",
+          409,
+        );
+      const result = work();
+      db.prepare(
+        "INSERT INTO financial_requests(request_key,payload,result) VALUES(?,?,?)",
+      ).run(identity, JSON.stringify(input), JSON.stringify(result));
+      return result;
+    });
   }
-  function addSlips(inputs, actor, batchKey) {
+  function submissionStatus(actor, operation, requestKey) {
+    const identity = submissionIdentity(actor, operation, requestKey);
+    const receipt = db
+      .prepare("SELECT result FROM financial_requests WHERE request_key=?")
+      .get(identity);
+    if (receipt)
+      return { status: "CONFIRMED", result: JSON.parse(receipt.result) };
+    const cancelled = db
+      .prepare(
+        "SELECT created_at FROM financial_cancellations WHERE request_key=?",
+      )
+      .get(identity);
+    return cancelled
+      ? { status: "CANCELLED", resolvedAt: cancelled.created_at }
+      : { status: "UNRESOLVED" };
+  }
+  function cancelSubmission(input, actor) {
+    const { operation, key } = input;
+    const identity = submissionIdentity(actor, operation, key);
+    const reason = cancellationReason(input.reason);
+    return transactional(() => {
+      const receipt = db
+        .prepare("SELECT result FROM financial_requests WHERE request_key=?")
+        .get(identity);
+      if (receipt) {
+        audit(actor, "RESOLVE_FINANCIAL_SUBMISSION", identity, {
+          operation,
+          outcome: "CONFIRMED",
+          reason,
+        });
+        return { status: "CONFIRMED", result: JSON.parse(receipt.result) };
+      }
+      const previous = db
+        .prepare(
+          "SELECT created_at FROM financial_cancellations WHERE request_key=?",
+        )
+        .get(identity);
+      if (previous)
+        return { status: "CANCELLED", resolvedAt: previous.created_at };
+      // No receipt does not prove a pre-receipt ledger key was never committed.
+      const scoped = actor + ":" + key;
+      const legacy =
+        operation === "COLLECTION"
+          ? db
+              .prepare(
+                "SELECT id FROM paper_collections WHERE recorded_by=? AND (request_key=? OR request_key=?)",
+              )
+              .get(actor, scoped, key)
+          : operation === "SLIP"
+            ? db
+                .prepare(
+                  "SELECT id FROM paper_slips WHERE recorded_by=? AND request_key=?",
+                )
+                .get(actor, scoped)
+            : db
+                .prepare(
+                  "SELECT id FROM paper_slips WHERE recorded_by=? AND substr(request_key,1,length(?))=? LIMIT 1",
+                )
+                .get(actor, scoped + ":", scoped + ":");
+      if (legacy)
+        throw appError(
+          "Existing legacy financial records require ledger reconciliation; this identity cannot be cancelled automatically.",
+          409,
+        );
+      const resolvedAt = new Date().toISOString();
+      db.prepare(
+        "INSERT INTO financial_cancellations(request_key,actor_id,reason,created_at) VALUES(?,?,?,?)",
+      ).run(identity, actor, reason, resolvedAt);
+      audit(actor, "RESOLVE_FINANCIAL_SUBMISSION", identity, {
+        operation,
+        outcome: "CANCELLED",
+        reason,
+      });
+      return { status: "CANCELLED", resolvedAt };
+    });
+  }
+  function employeeLedger(personId, actor) {
+    return transactional(() => {
+      const person = listPeople(actor).find((person) => person.id === personId);
+      if (!person) throw appError("Employee not found", 404);
+      const slips = db
+        .prepare(
+          "SELECT s.*,f.name field_name,v.void_date,v.reason void_reason FROM paper_slips s JOIN paper_fields f ON f.id=s.field_id LEFT JOIN paper_voids v ON v.record_id=s.id AND v.record_type='SLIP' WHERE s.person_id=? AND s.recorded_by=? ORDER BY s.slip_date,s.created_at",
+        )
+        .all(personId, actor);
+      const collections = db
+        .prepare(
+          "SELECT c.*,v.void_date,v.reason void_reason FROM paper_collections c JOIN paper_slips s ON s.id=c.slip_id LEFT JOIN paper_voids v ON v.record_id=c.id AND v.record_type='COLLECTION' WHERE s.person_id=? AND s.recorded_by=? ORDER BY c.collection_date,c.created_at",
+        )
+        .all(personId, actor);
+      return { person, slips, collections };
+    });
+  }
+  function addSlip(input, actor, requestKey) {
+    return financialRequest(actor, "SLIP", input, requestKey, () =>
+      insertSlip(input, actor, requestKey),
+    );
+  }
+  function addSlips(inputs, actor, batchKey, envelope = { slips: inputs }) {
     if (!Array.isArray(inputs) || inputs.length < 1 || inputs.length > 100)
       throw appError("Enter between 1 and 100 slips at a time");
     if (
@@ -326,22 +461,31 @@ CREATE TABLE IF NOT EXISTS paper_fields (
     )
       throw appError("Idempotency-Key header required");
     // One database transaction makes the spreadsheet Save All operation atomic.
-    return transactional(() =>
+    return financialRequest(actor, "BATCH", envelope, batchKey, () =>
       inputs.map((input, index) =>
         insertSlip(input, actor, `${batchKey}:${index}`),
       ),
     );
   }
   function insertSlip(input, actor, requestKey) {
+    if (!input || typeof input !== "object" || Array.isArray(input))
+      throw appError("Expected a paper slip object");
     amount(input.amountMinor);
     date(input.slipDate);
+    const itemDescription = validateDescription(input.itemDescription);
+    text(input.reference, "Reference", 200, false);
     key(requestKey);
     requestKey = actor + ":" + requestKey;
     const existing = db
       .prepare("SELECT id FROM paper_slips WHERE request_key=?")
       .get(requestKey);
-    if (existing) return { id: existing.id, duplicate: true };
+    if (existing)
+      throw appError(
+        "This legacy slip key has no payload receipt; reconcile the existing record before retrying",
+        409,
+      );
     const selected = field(input.fieldId);
+    text(input.name, "Name", 120, false);
     let personId = null;
     let personName = typeof input.name === "string" ? input.name.trim() : "";
     if (personName.length > 120)
@@ -357,7 +501,7 @@ CREATE TABLE IF NOT EXISTS paper_fields (
     }
     const id = randomUUID();
     db.prepare(
-      "INSERT INTO paper_slips(id,person_id,field_id,amount_minor,slip_date,reference,recorded_by,created_at,request_key,person_name) VALUES(?,?,?,?,?,?,?,?,?,?)",
+      "INSERT INTO paper_slips(id,person_id,field_id,amount_minor,slip_date,reference,recorded_by,created_at,request_key,person_name,item_description) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
     ).run(
       id,
       personId,
@@ -369,6 +513,7 @@ CREATE TABLE IF NOT EXISTS paper_fields (
       new Date().toISOString(),
       requestKey,
       personName || null,
+      itemDescription,
     );
     audit(actor, "ADD_PAPER_SLIP", id, {
       amountMinor: input.amountMinor,
@@ -382,19 +527,31 @@ CREATE TABLE IF NOT EXISTS paper_fields (
       fieldId: selected.id,
       personId,
       personName: personName || null,
+      itemDescription,
     };
   }
   function addCollection(input, actor, requestKey) {
+    if (!input || typeof input !== "object" || Array.isArray(input))
+      throw appError("Expected a collection object");
+    text(input.reference, "Reference", 200, false);
     amount(input.amountMinor);
     date(input.collectionDate);
     key(requestKey);
     if (!["PAYROLL", "CASH"].includes(input.method))
       throw appError("Collection method must be PAYROLL or CASH");
-    return transactional(() => {
+    return financialRequest(actor, "COLLECTION", input, requestKey, () => {
+      const legacyKey = requestKey;
+      requestKey = actor + ":" + requestKey;
       const existing = db
-        .prepare("SELECT id FROM paper_collections WHERE request_key=?")
-        .get(requestKey);
-      if (existing) return { id: existing.id, duplicate: true };
+        .prepare(
+          "SELECT id FROM paper_collections WHERE (request_key=? OR request_key=?) AND recorded_by=?",
+        )
+        .get(requestKey, legacyKey, actor);
+      if (existing)
+        throw appError(
+          "This legacy collection key has no payload receipt; reconcile the existing record before retrying",
+          409,
+        );
       const original = slip(input.slipId);
       if (
         db
@@ -602,6 +759,9 @@ CREATE TABLE IF NOT EXISTS paper_fields (
   }
   return {
     voidRecord,
+    submissionStatus,
+    cancelSubmission,
+    employeeLedger,
     buyerLedger,
     linkBuyer,
     listFields,

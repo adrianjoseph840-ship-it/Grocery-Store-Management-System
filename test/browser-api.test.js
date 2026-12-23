@@ -23,7 +23,7 @@ test("API client reports connection and JSON errors clearly", async () => {
     request("/example", {}, async () => {
       throw new Error("socket closed");
     }),
-    /Cannot connect to the canteen server/,
+    /Connection unavailable.*Resolve save status/,
   );
   await assert.rejects(
     request(

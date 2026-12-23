@@ -7,7 +7,10 @@
     <meta name="theme-color" content="#123d32" />
     <meta name="application-name" content="Canteen Ledger" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta
+      name="apple-mobile-web-app-status-bar-style"
+      content="black-translucent"
+    />
     <meta name="apple-mobile-web-app-title" content="Canteen" />
     <title>Canteen Ledger</title>
     <link rel="manifest" href="manifest.webmanifest" />
@@ -18,13 +21,14 @@
     <link rel="stylesheet" href="paper.css" />
   </head>
   <body class="login-mode">
+    <a class="skip-link" href="#view">Skip to workspace</a>
     <header class="topbar">
       <div class="topbar-inner">
         <div class="brand-wrap">
           <span class="brand-mark" aria-hidden="true">C</span>
           <div>
             <span class="brand">Canteen Ledger</span
-            ><small>Sales and accounts workspace</small>
+            ><small>Employee purchases and weekly settlement</small>
           </div>
         </div>
         <div id="identity"></div>
@@ -39,25 +43,15 @@
           </div>
           <div class="story-content">
             <div class="story-kicker">A clearer day at the counter</div>
-            <h1>
-              Every sale accounted for.<br /><em>Every balance in view.</em>
-            </h1>
+            <h1>Paper records. <br /><em>Clear weekly balances.</em></h1>
             <p>
-              Keep the queue moving while cash, staff tabs, and settlements stay
-              organized in one secure workspace.
+              Record employee purchases and manage weekly payments in one secure
+              workspace.
             </p>
-            <div class="story-preview" aria-hidden="true">
-              <div class="preview-head">
-                <span>Today's overview</span><span class="preview-dot"></span>
-              </div>
-              <div class="preview-bars">
-                <span></span><span></span><span></span><span></span><span></span
-                ><span></span><span></span>
-              </div>
-              <div class="preview-foot">
-                <span>Cash sales</span><strong>Live tracking</strong>
-              </div>
-            </div>
+            <p class="story-note">
+              Register employees. Record paper purchases. Settle each original
+              slip.
+            </p>
           </div>
           <div class="story-bottom">
             Canteen Ledger · Built for daily operations
@@ -70,12 +64,12 @@
             <p>Use the account your administrator created for you.</p>
             <form id="loginForm">
               <label
-                >Account email<input
+                >Username or email<input
                   name="username"
                   required
                   autocomplete="username"
-                  inputmode="email"
-                  placeholder="Enter your email"
+                  inputmode="text"
+                  placeholder="Enter your username or email"
                   autofocus
               /></label>
               <label
@@ -89,6 +83,9 @@
               <button class="full-width" disabled>Checking server…</button>
             </form>
             <p id="loginError" class="error" role="alert" hidden></p>
+            <button id="retryConnection" class="secondary" type="button" hidden>
+              Retry connection
+            </button>
             <div class="login-help">
               Need access? Ask your canteen administrator to create an account.
             </div>
@@ -96,9 +93,18 @@
         </div>
       </section>
       <div id="app" hidden>
+        <button
+          id="navToggle"
+          class="secondary"
+          type="button"
+          aria-expanded="false"
+          aria-controls="nav"
+        >
+          Menu
+        </button>
         <nav id="nav" aria-label="Main navigation"></nav>
         <p id="notice" role="status" aria-live="polite"></p>
-        <section id="view"></section>
+        <section id="view" tabindex="-1" aria-label="Workspace"></section>
       </div>
     </main>
     <script type="module" src="app.js"></script>

@@ -9,6 +9,12 @@ import {
 } from "node:crypto";
 import pg from "pg";
 import { isDeepStrictEqual } from "node:util";
+import {
+  itemDescription as validateDescription,
+  submissionIdentity,
+  paperOperations,
+  cancellationReason,
+} from "./paper-contract.js";
 import { databaseConfig } from "./database-config.js";
 import { initializeSchema } from "./postgres-schema.js";
 import { readJson, securityHeaders, loginLimiter, text } from "./http-utils.js";
@@ -63,7 +69,12 @@ const transaction = async (work) => {
 
 async function financialRequest(actor, path, input, key, work) {
   return transaction(async (client) => {
-    const requestKey = actor + ":" + path + ":" + key;
+    const rawKey =
+      path === paperOperations.COLLECTION ? key.slice(actor.length + 1) : key;
+    const operation = Object.keys(paperOperations).find(
+      (operation) => paperOperations[operation] === path,
+    );
+    const requestKey = submissionIdentity(actor, operation, rawKey);
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
       requestKey,
     ]);
@@ -80,6 +91,17 @@ async function financialRequest(actor, path, input, key, work) {
         );
       return previous.result;
     }
+    if (
+      await row(
+        "SELECT 1 FROM financial_cancellations WHERE request_key=$1",
+        [requestKey],
+        client,
+      )
+    )
+      throw appError(
+        "This submission identity was cancelled. Resolve recovery before starting a new submission.",
+        409,
+      );
     const result = await work(client);
     await client.query("INSERT INTO financial_requests VALUES($1,$2,$3)", [
       requestKey,
@@ -177,18 +199,19 @@ const validDate = (value) =>
   new Date(value).toISOString().slice(0, 10) === value;
 const validAmount = (value) =>
   Number.isSafeInteger(value) && value > 0 && value <= 2147483647;
-async function listPeople(owner) {
+async function listPeople(owner, client = pool) {
   return rows(
     `SELECT p.*,f.name field_name,
-    COALESCE((SELECT SUM(s.amount_minor) FROM paper_slips s WHERE NOT EXISTS(SELECT 1 FROM paper_voids v WHERE v.record_id=s.id) AND s.recorded_by=p.owner_id AND (s.person_id=p.id OR (s.person_id IS NULL AND lower(s.person_name)=lower(p.name) AND s.field_id=p.field_id))),0)::bigint -
-    COALESCE((SELECT SUM(c.amount_minor) FROM paper_collections c JOIN paper_slips s ON s.id=c.slip_id WHERE NOT EXISTS(SELECT 1 FROM paper_voids v WHERE v.record_id=c.id) AND NOT EXISTS(SELECT 1 FROM paper_voids v WHERE v.record_id=s.id) AND s.recorded_by=p.owner_id AND (s.person_id=p.id OR (s.person_id IS NULL AND lower(s.person_name)=lower(p.name) AND s.field_id=p.field_id))),0)::bigint outstanding_minor
+    COALESCE((SELECT SUM(s.amount_minor) FROM paper_slips s WHERE NOT EXISTS(SELECT 1 FROM paper_voids v WHERE v.record_id=s.id) AND s.recorded_by=p.owner_id AND s.person_id=p.id),0)::bigint -
+    COALESCE((SELECT SUM(c.amount_minor) FROM paper_collections c JOIN paper_slips s ON s.id=c.slip_id WHERE NOT EXISTS(SELECT 1 FROM paper_voids v WHERE v.record_id=c.id) AND NOT EXISTS(SELECT 1 FROM paper_voids v WHERE v.record_id=s.id) AND s.recorded_by=p.owner_id AND s.person_id=p.id),0)::bigint outstanding_minor
     FROM paper_people p JOIN paper_fields f ON f.id=p.field_id WHERE p.owner_id=$1 ORDER BY f.name,p.name`,
     [owner],
+    client,
   );
 }
 async function listSlips(owner) {
   return rows(
-    `SELECT s.*,f.name field_name,f.kind field_kind,COALESCE(s.person_name,p.name) display_name,
+    `SELECT s.*,f.name field_name,f.kind field_kind,COALESCE(s.person_name,p.name) display_name,p.name current_person_name,p.employee_code employee_code,p.field_id current_field_id,
     COALESCE((SELECT SUM(c.amount_minor) FROM paper_collections c WHERE c.slip_id=s.id AND NOT EXISTS(SELECT 1 FROM paper_voids v WHERE v.record_id=c.id)),0)::bigint collected_minor
     FROM paper_slips s JOIN paper_fields f ON f.id=s.field_id LEFT JOIN paper_people p ON p.id=s.person_id
     WHERE s.recorded_by=$1 AND NOT EXISTS(SELECT 1 FROM paper_voids v WHERE v.record_id=s.id) ORDER BY s.slip_date DESC,s.created_at DESC`,
@@ -281,14 +304,14 @@ async function paperReport(owner, from, to, client = pool) {
 
 async function buyerLedger(buyerId) {
   return rows(
-    `SELECT s.id,s.amount_minor amount,'PAPER_SLIP' type,s.reference,s.created_at
+    `SELECT s.id,s.amount_minor amount,'PAPER_SLIP' type,s.reference,s.created_at,s.item_description,s.slip_date transaction_date
     FROM paper_slips s JOIN paper_people p ON p.id=s.person_id JOIN paper_fields f ON f.id=s.field_id
     WHERE p.buyer_id=$1 AND f.kind='CREDIT'
-    UNION ALL SELECT c.id,-c.amount_minor amount,'PAYMENT' type,c.reference,c.created_at
+    UNION ALL SELECT c.id,-c.amount_minor amount,'PAYMENT' type,c.reference,c.created_at,NULL,c.collection_date
     FROM paper_collections c JOIN paper_slips s ON s.id=c.slip_id JOIN paper_people p ON p.id=s.person_id
     WHERE p.buyer_id=$1
- UNION ALL SELECT v.record_id,-s.amount_minor,'SLIP_REVERSAL',v.reason,v.created_at FROM paper_voids v JOIN paper_slips s ON s.id=v.record_id JOIN paper_people p ON p.id=s.person_id WHERE p.buyer_id=$1 AND v.record_type='SLIP'
- UNION ALL SELECT v.record_id,c.amount_minor,'PAYMENT_REVERSAL',v.reason,v.created_at FROM paper_voids v JOIN paper_collections c ON c.id=v.record_id JOIN paper_slips s ON s.id=c.slip_id JOIN paper_people p ON p.id=s.person_id WHERE p.buyer_id=$1 AND v.record_type='COLLECTION'
+ UNION ALL SELECT v.record_id,-s.amount_minor,'SLIP_REVERSAL',v.reason,v.created_at,NULL,v.void_date FROM paper_voids v JOIN paper_slips s ON s.id=v.record_id JOIN paper_people p ON p.id=s.person_id WHERE p.buyer_id=$1 AND v.record_type='SLIP'
+ UNION ALL SELECT v.record_id,c.amount_minor,'PAYMENT_REVERSAL',v.reason,v.created_at,NULL,v.void_date FROM paper_voids v JOIN paper_collections c ON c.id=v.record_id JOIN paper_slips s ON s.id=c.slip_id JOIN paper_people p ON p.id=s.person_id WHERE p.buyer_id=$1 AND v.record_type='COLLECTION'
  ORDER BY 5 DESC`,
     [buyerId],
   );
@@ -399,6 +422,128 @@ async function api(req, res, path) {
     throw appError("Change your temporary password before continuing", 403);
 
   if (path.startsWith("/api/paper/")) roles(user, "ADMIN", "CASHIER");
+  if (method === "POST" && path === "/api/paper/submission-cancel") {
+    const input = await body(req);
+    const { operation, key } = input;
+    const identity = submissionIdentity(user.id, operation, key);
+    const reason = cancellationReason(input.reason);
+    const result = await transaction(async (client) => {
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+        identity,
+      ]);
+      const receipt = await row(
+        "SELECT result FROM financial_requests WHERE request_key=$1",
+        [identity],
+        client,
+      );
+      if (receipt) {
+        await audit(
+          user.id,
+          "RESOLVE_FINANCIAL_SUBMISSION",
+          identity,
+          { operation, outcome: "CONFIRMED", reason },
+          client,
+        );
+        return { status: "CONFIRMED", result: receipt.result };
+      }
+      const previous = await row(
+        "SELECT created_at FROM financial_cancellations WHERE request_key=$1",
+        [identity],
+        client,
+      );
+      if (previous)
+        return { status: "CANCELLED", resolvedAt: previous.created_at };
+      const scoped = user.id + ":" + key;
+      const legacy =
+        operation === "COLLECTION"
+          ? await row(
+              "SELECT id FROM paper_collections WHERE recorded_by=$1 AND (request_key=$2 OR request_key=$3)",
+              [user.id, scoped, key],
+              client,
+            )
+          : operation === "SLIP"
+            ? await row(
+                "SELECT id FROM paper_slips WHERE recorded_by=$1 AND request_key=$2",
+                [user.id, scoped],
+                client,
+              )
+            : await row(
+                "SELECT id FROM paper_slips WHERE recorded_by=$1 AND left(request_key,length($2))=$2 LIMIT 1",
+                [user.id, scoped + ":"],
+                client,
+              );
+      if (legacy)
+        throw appError(
+          "Existing legacy financial records require ledger reconciliation; this identity cannot be cancelled automatically.",
+          409,
+        );
+      const resolvedAt = now();
+      await client.query(
+        "INSERT INTO financial_cancellations(request_key,actor_id,reason,created_at) VALUES($1,$2,$3,$4)",
+        [identity, user.id, reason, resolvedAt],
+      );
+      await audit(
+        user.id,
+        "RESOLVE_FINANCIAL_SUBMISSION",
+        identity,
+        { operation, outcome: "CANCELLED", reason },
+        client,
+      );
+      return { status: "CANCELLED", resolvedAt };
+    });
+    return json(res, 200, result);
+  }
+  if (method === "GET" && /^\/api\/paper\/people\/[^/]+\/ledger$/.test(path)) {
+    const result = await transaction(async (client) => {
+      await client.query(
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
+      );
+      const person = (await listPeople(user.id, client)).find(
+        (p) => p.id === path.split("/")[4],
+      );
+      if (!person) throw appError("Employee not found", 404);
+      const slips = await rows(
+        "SELECT s.*,f.name field_name,v.void_date,v.reason void_reason FROM paper_slips s JOIN paper_fields f ON f.id=s.field_id LEFT JOIN paper_voids v ON v.record_id=s.id AND v.record_type='SLIP' WHERE s.person_id=$1 AND s.recorded_by=$2 ORDER BY s.slip_date,s.created_at",
+        [person.id, user.id],
+        client,
+      );
+      const collections = await rows(
+        "SELECT c.*,v.void_date,v.reason void_reason FROM paper_collections c JOIN paper_slips s ON s.id=c.slip_id LEFT JOIN paper_voids v ON v.record_id=c.id AND v.record_type='COLLECTION' WHERE s.person_id=$1 AND s.recorded_by=$2 ORDER BY c.collection_date,c.created_at",
+        [person.id, user.id],
+        client,
+      );
+      return { person, slips, collections };
+    });
+    return json(res, 200, result);
+  }
+  if (method === "GET" && path === "/api/paper/submission-status") {
+    const query = new URL(req.url, "http://localhost").searchParams;
+    const identity = submissionIdentity(
+      user.id,
+      query.get("operation"),
+      query.get("key"),
+    );
+    const status = await transaction(async (client) => {
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+        identity,
+      ]);
+      const receipt = await row(
+        "SELECT result FROM financial_requests WHERE request_key=$1",
+        [identity],
+        client,
+      );
+      if (receipt) return { status: "CONFIRMED", result: receipt.result };
+      const cancelled = await row(
+        "SELECT created_at FROM financial_cancellations WHERE request_key=$1",
+        [identity],
+        client,
+      );
+      return cancelled
+        ? { status: "CANCELLED", resolvedAt: cancelled.created_at }
+        : { status: "UNRESOLVED" };
+    });
+    return json(res, 200, status);
+  }
   if (
     method === "POST" &&
     (path.includes("/paper/slips") || path === "/api/paper/collections")
@@ -654,6 +799,8 @@ async function api(req, res, path) {
   if (method === "GET" && path === "/api/paper/slips")
     return json(res, 200, await listSlips(user.id));
   const insertSlip = async (input, requestKey, client) => {
+    if (!input || typeof input !== "object" || Array.isArray(input))
+      throw appError("Expected a paper slip object");
     if (!validAmount(input.amountMinor) || !validDate(input.slipDate))
       throw appError("Valid amount and exact date required");
     requestKey = `${user.id}:${requestKey}`;
@@ -665,7 +812,11 @@ async function api(req, res, path) {
       [requestKey],
       client,
     );
-    if (existing) return existing;
+    if (existing)
+      throw appError(
+        "This legacy slip key has no payload receipt; reconcile the existing record before retrying",
+        409,
+      );
     const selected = await row(
       "SELECT kind FROM paper_fields WHERE id=$1",
       [input.fieldId],
@@ -674,6 +825,7 @@ async function api(req, res, path) {
     if (!selected) throw appError("Department not found", 404);
     text(input.name, "Name", 120, false);
     text(input.reference, "Reference", 200, false);
+    const itemDescription = validateDescription(input.itemDescription);
     let person = null;
     if (input.personId) {
       person = await row(
@@ -686,7 +838,7 @@ async function api(req, res, path) {
     }
     const slipId = id();
     await client.query(
-      "INSERT INTO paper_slips VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+      "INSERT INTO paper_slips(id,person_id,field_id,amount_minor,slip_date,reference,recorded_by,created_at,request_key,person_name,item_description) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
       [
         slipId,
         person?.id || null,
@@ -698,6 +850,7 @@ async function api(req, res, path) {
         now(),
         requestKey,
         input.name?.trim() || person?.name || null,
+        itemDescription,
       ],
     );
     await audit(
@@ -760,7 +913,12 @@ async function api(req, res, path) {
           [key],
           client,
         );
-        if (existing) return existing;
+        if (existing)
+          throw appError(
+            "This legacy collection key has no payload receipt; reconcile the existing record before retrying",
+            409,
+          );
+        text(input.reference, "Reference", 200, false);
         const slip = await row(
           "SELECT * FROM paper_slips WHERE id=$1 AND recorded_by=$2 FOR UPDATE",
           [input.slipId, user.id],
@@ -1032,6 +1190,8 @@ const allowed = new Set([
   "api.js",
   "paper-ui.js",
   "slip-sheet.js",
+  "date-ranges.js",
+  "submission-recovery.js",
   "style.css",
   "theme.css",
   "paper.css",

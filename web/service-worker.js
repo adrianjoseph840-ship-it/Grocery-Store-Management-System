@@ -1,10 +1,12 @@
-const CACHE = "canteen-shell-v1";
+const CACHE = "canteen-shell-v2-p3";
 const SHELL = [
   "/",
   "/index.html",
   "/app.js",
   "/api.js",
   "/paper-ui.js",
+  "/date-ranges.js",
+  "/submission-recovery.js",
   "/slip-sheet.js",
   "/style.css",
   "/theme.css",
@@ -24,7 +26,13 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches
       .keys()
-      .then((keys) => Promise.all(keys.filter((key) => key !== CACHE).map((key) => caches.delete(key)))),
+      .then((keys) =>
+        Promise.all(
+          keys
+            .filter((key) => key.startsWith("canteen-shell-") && key !== CACHE)
+            .map((key) => caches.delete(key)),
+        ),
+      ),
   );
   self.clients.claim();
 });
@@ -34,6 +42,7 @@ self.addEventListener("fetch", (event) => {
   if (
     event.request.method !== "GET" ||
     url.origin !== self.location.origin ||
+    !SHELL.includes(url.pathname) ||
     url.pathname.startsWith("/api/")
   )
     return;
@@ -46,6 +55,16 @@ self.addEventListener("fetch", (event) => {
         }
         return response;
       })
-      .catch(() => caches.match(event.request).then((cached) => cached || caches.match("/"))),
+      .catch(() =>
+        caches
+          .match(event.request)
+          .then(
+            (cached) =>
+              cached ||
+              (event.request.mode === "navigate"
+                ? caches.match("/")
+                : Response.error()),
+          ),
+      ),
   );
 });

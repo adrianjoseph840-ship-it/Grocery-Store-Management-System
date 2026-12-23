@@ -1,0 +1,23 @@
+﻿{
+  "release": "2.0",
+  "phase": 4,
+  "status": "passed",
+  "nodeVersion": "24.24.0",
+  "postgresVersion": 16,
+  "automatedTests": {
+    "passed": 30,
+    "failed": 0,
+    "skipped": 0
+  },
+  "browserTests": {
+    "passed": 6,
+    "failed": 0
+  },
+  "sourceIntegrity": {
+    "matched": 72,
+    "different": 0,
+    "missing": 0
+  },
+  "exitCode": 0,
+  "productionVerified": false
+}

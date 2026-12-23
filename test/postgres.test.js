@@ -104,6 +104,8 @@ test(
         fieldId: credit.id,
         amountMinor: 10000,
         slipDate: "2026-12-01",
+        itemDescription: " Rice, chicken ",
+        reference: "original paper",
       };
       const key = randomUUID();
       const results = await Promise.all([
@@ -113,6 +115,22 @@ test(
       assert.equal(results[0].status, 201);
       assert.equal(results[0].value.id, results[1].value.id);
       const slipId = results[0].value.id;
+      const stored = (await call("/paper/slips")).value.find(
+        (e) => e.id === slipId,
+      );
+      assert.equal(stored.item_description, " Rice, chicken ");
+      assert.equal(stored.reference, "original paper");
+      for (const invalid of ["x".repeat(501), ["Coffee"], 123]) {
+        assert.equal(
+          (
+            await call("/paper/slips/batch", "POST", {
+              slips: [input, { ...input, itemDescription: invalid }],
+            })
+          ).status,
+          400,
+        );
+      }
+      assert.equal((await call("/paper/slips")).value.length, 1);
       assert.equal(
         (
           await call(
@@ -163,6 +181,18 @@ test(
         (await call("/buyers/" + buyer.id + "/ledger")).value.length,
         2,
       );
+      assert.equal(
+        (await call("/buyers/" + buyer.id + "/ledger")).value.find(
+          (e) => e.type === "PAPER_SLIP",
+        ).item_description,
+        " Rice, chicken ",
+      );
+      assert.equal(
+        (await call("/buyers/" + buyer.id + "/ledger")).value.find(
+          (e) => e.type === "PAPER_SLIP",
+        ).transaction_date,
+        "2026-12-01",
+      );
       const cashSlip = (
         await call("/paper/slips", "POST", {
           fieldId: cash.id,
@@ -170,6 +200,11 @@ test(
           slipDate: "2026-12-01",
         })
       ).value;
+      assert.equal(
+        (await call("/paper/slips")).value.find((e) => e.id === cashSlip.id)
+          .item_description,
+        null,
+      );
       assert.equal(
         (
           await call("/paper/collections", "POST", {
@@ -248,6 +283,121 @@ test(
       );
       assert.equal((await call("/buyers/" + buyer.id + "/ledger")).status, 403);
       assert.equal((await call("/paper/history")).status, 403);
+      assert.equal(
+        (
+          await call("/paper/submission-cancel", "POST", {
+            operation: "SLIP",
+            key: "guard-denied-key",
+            reason: "Not authorized",
+          })
+        ).status,
+        403,
+      );
+      assert.equal(
+        (await call("/paper/people/" + person.id + "/ledger")).status,
+        403,
+      );
+      await call("/login", "POST", {
+        username: "admin",
+        password: "TestPassword123456",
+      });
+      const historyView = await call("/paper/people/" + person.id + "/ledger");
+      assert.equal(historyView.status, 200);
+      assert.ok(
+        historyView.value.slips.some((s) => s.id === slipId && s.void_date),
+      );
+      const terminalKey = randomUUID();
+      const cancelled = await call("/paper/submission-cancel", "POST", {
+        operation: "SLIP",
+        key: terminalKey,
+        reason: "Explicit abandoned request",
+      });
+      assert.equal(cancelled.value.status, "CANCELLED");
+      assert.equal(
+        (await call("/paper/slips", "POST", input, terminalKey)).status,
+        409,
+      );
+      assert.equal(
+        (
+          await call(
+            "/paper/submission-status?operation=SLIP&key=" + terminalKey,
+          )
+        ).value.status,
+        "CANCELLED",
+      );
+      assert.equal(
+        (
+          await call("/paper/submission-cancel", "POST", {
+            operation: "SLIP",
+            key,
+            reason: "Confirm original after response loss",
+          })
+        ).value.status,
+        "CONFIRMED",
+      );
+      for (const operation of ["SLIP", "BATCH", "COLLECTION"]) {
+        const original = (await call("/paper/slips", "POST", input)).value;
+        const raceKey = randomUUID();
+        const route =
+          operation === "SLIP"
+            ? "/paper/slips"
+            : operation === "BATCH"
+              ? "/paper/slips/batch"
+              : "/paper/collections";
+        const payload =
+          operation === "SLIP"
+            ? input
+            : operation === "BATCH"
+              ? { slips: [input, input] }
+              : {
+                  slipId: original.id,
+                  amountMinor: 100,
+                  method: "CASH",
+                  collectionDate: "2026-12-22",
+                };
+        const [write, resolution] = await Promise.all([
+          call(route, "POST", payload, raceKey),
+          call("/paper/submission-cancel", "POST", {
+            operation,
+            key: raceKey,
+            reason: "Concurrent response recovery",
+          }),
+        ]);
+        assert.equal(resolution.status, 200);
+        const status = (
+          await call(
+            "/paper/submission-status?operation=" +
+              operation +
+              "&key=" +
+              raceKey,
+          )
+        ).value;
+        assert.ok(["CONFIRMED", "CANCELLED"].includes(status.status));
+        if (status.status === "CONFIRMED") {
+          assert.equal(write.status, 201);
+          assert.deepEqual(status.result, write.value);
+          assert.deepEqual(
+            (await call(route, "POST", payload, raceKey)).value,
+            status.result,
+          );
+        } else {
+          assert.equal(write.status, 409);
+          assert.equal(
+            (await call(route, "POST", payload, raceKey)).status,
+            409,
+          );
+        }
+        assert.equal(
+          (
+            await call("/paper/submission-cancel", "POST", {
+              operation,
+              key: raceKey,
+              reason: "Repeated resolution",
+            })
+          ).value.status,
+          status.status,
+        );
+      }
     } finally {
       child.kill();
       await new Promise((resolve) => {

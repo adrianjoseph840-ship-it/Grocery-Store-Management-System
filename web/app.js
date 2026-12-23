@@ -1,5 +1,6 @@
 import { request } from "./api.js";
 import { renderPaperPage } from "./paper-ui.js";
+import { setSubmissionAccount, recoveryGate } from "./submission-recovery.js";
 
 if ("serviceWorker" in navigator)
   window.addEventListener("load", () =>
@@ -40,6 +41,10 @@ async function act(fn) {
 }
 const form = (event) => Object.fromEntries(new FormData(event.target));
 async function boot() {
+  $("#loginError").hidden = true;
+  $("#retryConnection").hidden = true;
+  $("#loginForm button").disabled = true;
+  $("#loginForm button").textContent = "Checking connection…";
   try {
     // Detect VS Code Live Server and other static previews before login.
     await request("/health");
@@ -55,19 +60,46 @@ async function boot() {
       $("#loginError").textContent = error.message;
       $("#loginError").hidden = false;
       $("#loginForm button").disabled = true;
+      $("#retryConnection").hidden = false;
     }
   }
+}
+function canLeaveFinancialForm() {
+  if (
+    document.querySelector(
+      '#sheetForm[data-pending="true"], #collectForm[data-pending="true"]',
+    )
+  ) {
+    notice(
+      "Retry the same submission or choose Resolve save status before leaving this page.",
+      true,
+    );
+    return false;
+  }
+  if (document.querySelector('#sheetForm[data-dirty="true"]'))
+    return confirm("Discard unsaved paper slips?");
+  return true;
 }
 async function showApp() {
   document.body.classList.remove("login-mode");
   $("#login").hidden = true;
   $("#app").hidden = false;
+  $("#navToggle").hidden = !!me.must_change_password;
   if (me.must_change_password) return showRequiredPasswordChange();
+  setSubmissionAccount(me.id);
   $("#identity").innerHTML =
     `${esc(me.name)} · ${esc(me.role)} <button class="secondary" id="logout">Log out</button>`;
   $("#logout").onclick = async () => {
+    if (!canLeaveFinancialForm()) return;
     await request("/logout", { method: "POST" });
     location.reload();
+  };
+  const navLabels = {
+    "Paper slips": "Paper slips",
+    "People & departments": "People & departments",
+    "Debt monitor": "Employee ledgers",
+    Collections: "Weekly settlement",
+    "Weekly report": "Reports",
   };
   const tabs =
     me.role === "ADMIN"
@@ -99,13 +131,23 @@ async function showApp() {
   $("#nav").innerHTML = tabs
     .map(
       (tab, i) =>
-        `<button data-tab="${tab}" class="${i ? "" : "active"}">${tab}</button>`,
+        `<button data-tab="${tab}" ${i ? "" : 'aria-current="page"'} class="${i ? "" : "active"}">${navLabels[tab] || tab}</button>`,
     )
     .join("");
+  $("#navToggle").onclick = () => {
+    const open = $("#nav").classList.toggle("is-open");
+    $("#navToggle").setAttribute("aria-expanded", String(open));
+  };
   $("#nav").onclick = (e) => {
     if (e.target.dataset.tab) {
+      if (!canLeaveFinancialForm()) return;
+      $("#nav button.active")?.removeAttribute("aria-current");
       $("#nav button.active")?.classList.remove("active");
+      e.target.setAttribute("aria-current", "page");
       e.target.classList.add("active");
+      $("#nav").classList.remove("is-open");
+      $("#navToggle").setAttribute("aria-expanded", "false");
+      $("#navToggle").textContent = "Menu · " + e.target.textContent;
       render(e.target.dataset.tab);
     }
   };
@@ -144,11 +186,20 @@ function showRequiredPasswordChange() {
   };
 }
 async function render(tab) {
+  $("#view").setAttribute("aria-busy", "true");
   $("#nav")
     .querySelectorAll("button")
     .forEach((button) => (button.disabled = true));
   notice("");
+  $("#view").innerHTML =
+    '<div class="loading-panel" role="status">Loading…</div>';
   try {
+    if (
+      ["ADMIN", "CASHIER"].includes(me.role) &&
+      ["Dashboard", "Paper slips", "Collections"].includes(tab) &&
+      (await recoveryGate($("#view"), notice))
+    )
+      return;
     if (
       [
         "Dashboard",
@@ -175,7 +226,16 @@ async function render(tab) {
     if (tab === "My profile") return profile();
   } catch (error) {
     notice(error.message, true);
+    $("#view").innerHTML =
+      '<div class="empty"><p>This page could not load. Your financial records have not been changed by this page request.</p><button id="retryPage" class="secondary">Retry loading</button></div>';
+    $("#retryPage").onclick = () => render(tab);
   } finally {
+    $("#view").setAttribute("aria-busy", "false");
+    const heading = $("#view h1");
+    if (heading) {
+      heading.tabIndex = -1;
+      heading.focus({ preventScroll: true });
+    }
     $("#nav")
       .querySelectorAll("button")
       .forEach((button) => (button.disabled = false));
@@ -447,10 +507,12 @@ async function buyers() {
   };
 }
 async function account(id) {
-  const b = await request("/buyers/" + id),
-    ledger = await request("/buyers/" + id + "/ledger");
+  const [b, ledger] = await Promise.all([
+    request("/buyers/" + id),
+    request("/buyers/" + id + "/ledger"),
+  ]);
   $("#view").innerHTML =
-    `<div class="card"><h1>${esc(b.name)}</h1><p>Outstanding debt</p><div class="metric">${pesos(b.balanceMinor)}</div>${me.role !== "BUYER" ? `<p>Available credit: ${pesos(b.availableCreditMinor)}</p><form id="payment" class="inline"><label>Cash payment (₱)<input name="amount" type="number" min=".01" step=".01" required></label><button>Record payment</button></form>${me.role === "ADMIN" ? `<form id="paper" class="inline"><label>Paper debt amount (₱)<input name="amount" type="number" min=".01" step=".01" required></label><label>Paper reference<input name="reference" required></label><button>Import paper debt</button></form>` : ""}` : ""}</div><div class="card"><h2>Statement</h2>${ledger.map((l) => `<div class="row"><span>${esc(l.type)} <span class="muted">${esc(l.reference || "")} · ${new Date(l.created_at).toLocaleString()}</span></span><strong>${pesos(l.amount)}</strong></div>`).join("") || "<p>No entries yet.</p>"}</div>`;
+    `<div class="card personal-balance"><div class="eyebrow">Personal account</div><h1>${esc(b.name)}</h1><p>Current outstanding balance</p><div class="metric">${pesos(b.balanceMinor)}</div>${me.role !== "BUYER" ? `<p>Available credit: ${pesos(b.availableCreditMinor)}</p><form id="payment" class="inline"><label>Cash payment (₱)<input name="amount" type="number" min=".01" step=".01" required></label><button>Record payment</button></form>${me.role === "ADMIN" ? `<form id="paper" class="inline"><label>Paper debt amount (₱)<input name="amount" type="number" min=".01" step=".01" required></label><label>Paper reference<input name="reference" required></label><button>Import paper debt</button></form>` : ""}` : ""}</div><div class="card"><h2>Personal statement</h2><p>Original purchases, payments and dated corrections. No entry is removed when corrected.</p><div class="statement-list">${ledger.map((l) => `<article class="statement-entry"><div><strong>${esc({ PAPER_SLIP: "Purchase", PAYMENT: "Payment", SLIP_REVERSAL: "Purchase reversed", PAYMENT_REVERSAL: "Payment reversed" }[l.type] || l.type)}</strong><div class="muted">${l.transaction_date ? esc(l.transaction_date) : new Date(l.created_at).toLocaleDateString("en-PH", { timeZone: "Asia/Manila" })}</div><div class="description-text">${esc(l.item_description ?? "")}</div><div class="muted">${esc(l.reference || "")}</div></div><strong class="money">${pesos(l.amount)}</strong></article>`).join("") || '<div class="empty">No statement entries yet. Posted purchases and payments will appear here.</div>'}</div></div>`;
   if ($("#payment"))
     $("#payment").onsubmit = (e) => {
       e.preventDefault();
@@ -578,16 +640,26 @@ function editAccount(person, sections) {
 }
 async function verify() {
   $("#view").innerHTML =
-    `<div class="card"><h1>Buyer verification</h1><p>Enter the buyer's username.</p><form id="lookup" class="inline"><label>Username<input name="username" required></label><button>Check status</button></form><div id="result"></div></div>`;
+    `<div class="card"><h1>Buyer verification</h1><p>Check the buyer's authorized credit or restriction status. Personal statement details are not shown here.</p><form id="lookup" class="inline"><label>Username<input name="username" required></label><button>Check status</button></form><div id="result"></div></div>`;
   $("#lookup").onsubmit = (e) => {
     e.preventDefault();
-    act(async () => {
-      const b = await request(
-        "/verify?username=" + encodeURIComponent(form(e).username),
-      );
-      $("#result").innerHTML =
-        `<h2>${esc(b.name)}</h2><span class="pill ${b.status === "CLEAR" ? "" : "warning"}">${esc(b.status.replace("_", " "))}</span>`;
-    });
+    const button = e.target.querySelector("button");
+    button.disabled = true;
+    (async () => {
+      try {
+        const b = await request(
+          "/verify?username=" + encodeURIComponent(form(e).username),
+        );
+        $("#result").innerHTML =
+          `<h2>${esc(b.name)}</h2><span class="pill ${b.status === "CLEAR" ? "" : "warning"}">${esc(b.status.replace("_", " "))}</span>`;
+      } catch (error) {
+        notice(error.message, true);
+        $("#result").textContent =
+          "Status unavailable. Check the connection and retry.";
+      } finally {
+        button.disabled = false;
+      }
+    })();
   };
 }
 async function sales() {
@@ -641,7 +713,7 @@ async function reports() {
 async function audit() {
   const rows = await request("/reports/audit");
   $("#view").innerHTML =
-    `<h1>Audit log</h1><div class="card">${rows.map((r) => `<div class="row"><span>${esc(r.action)} <span class="muted">${esc(r.subject_id || "")}</span></span><time>${new Date(r.created_at).toLocaleString()}</time></div>`).join("")}</div>`;
+    `<h1>Audit log</h1><div class="card">${rows.map((r) => `<div class="row"><div><strong>${esc(r.action)}</strong><div class="record-identity">${esc(r.subject_id || "")}</div>${r.action === "RESOLVE_FINANCIAL_SUBMISSION" ? `<div class="description-text">${esc(r.details || "")}</div>` : ""}</div><time>${new Date(r.created_at).toLocaleString("en-PH", { timeZone: "Asia/Manila" })}</time></div>`).join("") || '<div class="empty">No audit entries available.</div>'}</div>`;
 }
 $("#loginForm").onsubmit = async (e) => {
   e.preventDefault();
@@ -662,4 +734,21 @@ $("#loginForm").onsubmit = async (e) => {
     button.disabled = false;
   }
 };
+$("#retryConnection").onclick = boot;
+window.addEventListener("canteen:recover-submission", () => {
+  if (!["ADMIN", "CASHIER"].includes(me?.role)) return;
+  $("#nav button.active")?.removeAttribute("aria-current");
+  $("#nav button.active")?.classList.remove("active");
+  const dashboard = $('#nav [data-tab="Dashboard"]');
+  dashboard?.classList.add("active");
+  dashboard?.setAttribute("aria-current", "page");
+  render("Dashboard");
+});
 boot();
+
+window.addEventListener("beforeunload", (event) => {
+  if (document.querySelector('#collectForm[data-pending="true"]')) {
+    event.preventDefault();
+    event.returnValue = "";
+  }
+});

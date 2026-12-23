@@ -1,5 +1,7 @@
 import { request } from "./api.js";
 import { sheetPage } from "./slip-sheet.js";
+import { today, weekStart, dateRange } from "./date-ranges.js";
+import { submitFinancial } from "./submission-recovery.js";
 
 /** Screens for the paper-slip workflow. The API remains the source of all totals. */
 const $ = (selector) => document.querySelector(selector);
@@ -16,32 +18,28 @@ const pesos = (minor) =>
     (minor || 0) / 100,
   );
 const centavos = (value) => Math.round(Number(value) * 100);
-const today = () =>
-  new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Manila" });
-const weekStart = (day) => {
-  const date = new Date(`${day}T00:00:00Z`);
-  date.setUTCDate(date.getUTCDate() - ((date.getUTCDay() + 6) % 7));
-  return date.toISOString().slice(0, 10);
-};
-const addDays = (day, count) => {
-  const date = new Date(`${day}T00:00:00Z`);
-  date.setUTCDate(date.getUTCDate() + count);
-  return date.toISOString().slice(0, 10);
-};
 const fieldOptions = (fields) =>
   fields.map((f) => `<option value="${f.id}">${esc(f.name)}</option>`).join("");
 const metric = (label, value, note) =>
   `<div class="card paper-metric"><div class="eyebrow">${label}</div><div class="metric">${pesos(value)}</div><div class="muted">${note}</div></div>`;
 
 export async function renderPaperPage(tab, view, notice, role) {
+  let busy = false;
   const run = async (action) => {
+    if (busy) return;
+    busy = true;
+    const navigation = [...document.querySelectorAll("#nav button")];
+    navigation.forEach((button) => (button.disabled = true));
     try {
       await action();
     } catch (error) {
       notice(error.message, true);
+    } finally {
+      busy = false;
+      navigation.forEach((button) => (button.disabled = false));
     }
   };
-  if (tab === "Dashboard") return dashboard(view);
+  if (tab === "Dashboard") return dashboard(view, notice);
   if (tab === "Paper slips") return sheetPage(view, notice, run);
   if (tab === "People & departments")
     return peoplePage(view, notice, run, role);
@@ -51,38 +49,100 @@ export async function renderPaperPage(tab, view, notice, role) {
   if (tab === "Weekly report") return reportPage(view, notice, run);
 }
 
-async function dashboard(view) {
-  const defaultFrom = today();
-  const defaultTo = addDays(defaultFrom, 5);
-  const [all, selected] = await Promise.all([
-    request("/paper/report"),
-    request(`/paper/report?from=${defaultFrom}&to=${defaultTo}`),
-  ]);
-  view.innerHTML = `<div class="page-head"><div><div class="eyebrow">PAPER SLIP LEDGER</div><h1>Canteen dashboard</h1><p>Slip sales across all departments.</p></div><span class="pill">Updated now</span></div>
-    <div class="card"><h2>Choose dates</h2><form id="dashboardPeriod" class="inline"><label>From<input name="from" type="date" value="${defaultFrom}" required></label><label>To<input name="to" type="date" value="${defaultTo}" required></label><button>Show total</button></form></div>
-    <div class="grid paper-kpis">${metric("Total sales", all.salesMinor, "All recorded slips")}<div class="card paper-metric"><div class="eyebrow">Selected dates</div><div class="metric" id="dashboardPeriodTotal">${pesos(selected.salesMinor)}</div><div class="muted" id="dashboardPeriodDates">${selected.from} to ${selected.to}</div></div></div>
-    <div class="card"><h2>Sales by department</h2><p class="muted" id="departmentPeriodDates"></p><div id="departmentPeriodRows"></div></div>`;
-  const drawDepartments = (report) => {
-    const max = Math.max(...report.fields.map((field) => field.salesMinor), 1);
-    $("#departmentPeriodDates").textContent = `${report.from} to ${report.to}`;
-    $("#departmentPeriodRows").innerHTML = report.fields
-      .map(
-        (field) =>
-          `<div class="field-line"><div class="field-label"><strong>${esc(field.name)}</strong><span>${pesos(field.salesMinor)}</span></div><div class="field-track"><div style="width:${Math.round((field.salesMinor / max) * 100)}%"></div></div></div>`,
-      )
-      .join("");
+const periodControls = (id, day = today()) => {
+  const { from, to } = dateRange("Week", day);
+  return `<div class="card period-card"><div class="report-presets" role="group" aria-label="Reporting period">${["Day", "Week", "Last week", "Month", "Year"].map((p) => `<button type="button" class="secondary ${p === "Week" ? "selected-period" : ""}" data-period="${p}" aria-pressed="${p === "Week"}">${p}</button>`).join("")}<button type="button" class="secondary" data-period="Custom" aria-pressed="false">Custom</button></div><form id="${id}" class="inline"><label>From<input name="from" type="date" value="${from}" required></label><label>To<input name="to" type="date" value="${to}" required></label><button>Apply dates</button></form></div>`;
+};
+function bindPeriod(view, id, render, onError, loadReport = true) {
+  const form = view.querySelector("#" + id);
+  const buttons = [...view.querySelectorAll("[data-period]")];
+  let version = 0;
+  const selected = (p) =>
+    buttons.forEach((b) => {
+      b.classList.toggle("selected-period", b.dataset.period === p);
+      b.setAttribute("aria-pressed", String(b.dataset.period === p));
+    });
+  const load = async () => {
+    const requestVersion = ++version;
+    const { from, to } = Object.fromEntries(new FormData(form));
+    if (!from || !to || from > to) return onError("Choose a valid date range.");
+    try {
+      const report = loadReport
+        ? await request(
+            `/paper/report?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
+          )
+        : { from, to };
+      if (form.isConnected && requestVersion === version) render(report);
+    } catch (error) {
+      if (form.isConnected && requestVersion === version)
+        onError(error.message);
+    }
   };
-  drawDepartments(selected);
-  $("#dashboardPeriod").onsubmit = async (event) => {
+  buttons.forEach(
+    (b) =>
+      (b.onclick = () => {
+        const period = b.dataset.period;
+        selected(period);
+        if (period === "Custom") {
+          form.elements.from.focus();
+          return;
+        }
+        const { from, to } = dateRange(period);
+        form.elements.from.value = from;
+        form.elements.to.value = to;
+        return load();
+      }),
+  );
+  form.oninput = () => selected("Custom");
+  form.onsubmit = (event) => {
     event.preventDefault();
-    const { from, to } = Object.fromEntries(new FormData(event.target));
-    const report = await request(
-      `/paper/report?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
-    );
-    $("#dashboardPeriodTotal").textContent = pesos(report.salesMinor);
-    $("#dashboardPeriodDates").textContent = `${report.from} to ${report.to}`;
-    drawDepartments(report);
+    return load();
   };
+  return load();
+}
+
+async function dashboard(view, notice) {
+  view.innerHTML = `<div class="page-head"><div><h1>Dashboard</h1><p>Monitor purchases, weekly payments and outstanding credit for your recorded slips.</p></div><div class="directory-actions"><button data-go="Paper slips">Record purchases</button><button class="secondary" data-go="Collections">Weekly settlement</button></div></div>
+    ${periodControls("dashboardPeriod")}<div id="dashboardContent" aria-live="polite" class="loading-panel">Loading financial overview…</div>`;
+  view
+    .querySelectorAll("[data-go]")
+    .forEach(
+      (b) =>
+        (b.onclick = () =>
+          document.querySelector(`#nav [data-tab="${b.dataset.go}"]`)?.click()),
+    );
+  await bindPeriod(
+    view,
+    "dashboardPeriod",
+    (report) => {
+      const max = Math.max(
+        ...report.fields.map((f) => Math.abs(f.salesMinor)),
+        1,
+      );
+      const chart = report.fields
+        .map(
+          (f) =>
+            `<div class="field-line"><div class="field-label"><strong>${esc(f.name)}</strong><span>${pesos(f.salesMinor)}</span></div><div class="field-track"><div class="${f.salesMinor < 0 ? "negative" : ""}" style="width:${Math.round((Math.abs(f.salesMinor) / max) * 100)}%"></div></div></div>`,
+        )
+        .join("");
+      view.querySelector("#dashboardContent").innerHTML =
+        `<p class="period-caption">${esc(report.from)} – ${esc(report.to)}</p><div class="grid paper-kpis">${metric("Purchases", report.salesMinor, "Net purchases in selected dates")}${metric("Payments collected", report.collectedMinor, "Net receipts in selected dates")}${metric("Outstanding as of end date", report.outstandingMinor, "Includes earlier unpaid credit")}${metric("Payroll deductions", report.payrollMinor, "In selected dates")}</div><div class="two"><div class="card"><h2>Purchases by department</h2>${chart || '<p class="muted">No departments.</p>'}</div><div class="card"><h2>Department balances</h2><p class="muted">Outstanding credit as of ${esc(report.to)}</p>${report.fields
+          .filter((f) => f.kind === "CREDIT")
+          .map(
+            (f) =>
+              `<div class="row"><strong>${esc(f.name)}</strong><span class="debt-value ${f.outstandingMinor > 0 ? "has-debt" : ""}">${pesos(f.outstandingMinor)}</span></div>`,
+          )
+          .join(
+            "",
+          )}<div class="summary-line"><strong>Total outstanding</strong><strong>${pesos(report.outstandingMinor)}</strong></div></div></div>`;
+      notice("");
+    },
+    (message) => {
+      view.querySelector("#dashboardContent").textContent =
+        "Could not load overview. Apply dates to retry.";
+      notice(message, true);
+    },
+  );
 }
 
 async function slipsPage(view, notice, run) {
@@ -137,10 +197,54 @@ async function peoplePage(view, notice, run, role) {
     request("/paper/people"),
   ]);
   view.innerHTML = `<div class="page-head"><div><div class="eyebrow">ORGANIZATION</div><h1>People & departments</h1><p>Add workers here so their names can be selected when entering slips. Link a buyer account to publish their named slips and collections in their statement.</p></div></div>
-    <div class="two"><div class="card"><h2>Add a person</h2><form id="addPaperPerson"><label>Full name<input name="name" required></label><label>Employee code (optional)<input name="employeeCode"></label><label>Department<select name="fieldId">${fieldOptions(fields.filter((f) => f.kind === "CREDIT"))}</select></label><button>Add person</button></form></div>${role === "ADMIN" ? '<div class="card"><h2>Add a department</h2><p class="muted">The default departments are ready. Add another for a new payroll group.</p><form id="addPaperField"><label>Department name<input name="name" placeholder="e.g. Maintenance" required></label><button class="secondary">Add department</button></form></div>' : ""}</div>
-    <div class="card"><h2>Search worker debt</h2><form id="workerDebtSearch" class="inline"><label>Worker name or employee code<input name="query" type="search" placeholder="Enter a worker name" autocomplete="off" required></label><button>Search</button></form><div id="workerDebtResults" class="worker-debt-results"></div></div>
-    <div class="card"><h2>Worker directory</h2>${people.map((person) => `<div class="row"><div><strong>${esc(person.name)}</strong><div class="muted">${esc(person.field_name)}${person.employee_code ? ` · ${esc(person.employee_code)}` : ""}</div></div><div class="directory-actions">${role === "ADMIN" && !person.buyer_id ? `<button type="button" class="secondary" data-link-buyer="${person.id}">Link buyer</button>` : ""}<button type="button" class="secondary" data-edit-person="${person.id}">Edit</button><button type="button" class="secondary danger" data-delete-person="${person.id}">Delete</button></div></div>`).join("") || '<div class="empty">No workers added yet.</div>'}</div>
+    <div class="two"><div class="card"><h2>Register employee</h2><form id="addPaperPerson"><label>Full name<input name="name" required></label><label>Employee code (optional)<input name="employeeCode"></label><label>Department<select name="fieldId">${fieldOptions(fields.filter((f) => f.kind === "CREDIT"))}</select></label><button>Register employee</button></form></div>${role === "ADMIN" ? '<div class="card"><h2>Add a department</h2><p class="muted">The default departments are ready. Add another for a new payroll group.</p><form id="addPaperField"><label>Department name<input name="name" placeholder="e.g. Maintenance" required></label><button class="secondary">Add department</button></form></div>' : ""}</div>
+    <details class="card"><summary>Quick balance lookup</summary><form id="workerDebtSearch" class="inline"><label>Worker name or employee code<input name="query" type="search" placeholder="Enter a worker name" autocomplete="off" required></label><button>Search</button></form><div id="workerDebtResults" class="worker-debt-results"></div></details>
+    <div class="card"><h2>Employee directory</h2><p id="directoryCount" class="muted" role="status"></p><div class="inline"><label>Search employee<input id="directorySearch" type="search" placeholder="Name or employee code"></label><label>Department<select id="directoryDepartment"><option value="">All departments</option>${fieldOptions(fields.filter((f) => f.kind === "CREDIT"))}</select></label></div>${people.map((person) => `<div class="row" data-directory-field="${person.field_id}" data-directory-search="${esc((person.name + " " + (person.employee_code || "")).toLowerCase())}"><div><strong>${esc(person.name)}</strong><div class="muted">Current department: ${esc(person.field_name)}</div><div class="record-identity">${esc(person.employee_code ? "Code: " + person.employee_code : "No employee code")} · ID ${esc(person.id)}</div></div><div><span class="muted">Current outstanding</span><strong class="money employee-balance">${pesos(person.outstanding_minor)}</strong></div><div class="directory-actions"><button class="secondary" data-open-ledger="${person.id}">Ledger</button>${role === "ADMIN" && !person.buyer_id ? `<button type="button" class="secondary" data-link-buyer="${person.id}">Link buyer</button>` : ""}<button type="button" class="secondary" data-edit-person="${person.id}">Edit</button><button type="button" class="secondary danger" data-delete-person="${person.id}">Delete</button></div></div>`).join("") || '<div class="empty">No workers added yet.</div>'}</div>
     <div class="card"><h2>Department directory</h2><div class="field-directory">${fields.map((f) => `<div class="field-directory-item"><div><strong>${esc(f.name)}</strong><div class="muted">${f.kind === "CASH" ? "Immediate cash sales" : `${people.filter((p) => p.field_id === f.id).length} people`}</div></div><div class="directory-actions"><span class="pill">${f.kind === "CASH" ? "Cash" : "Payroll"}</span>${role === "ADMIN" && f.kind !== "CASH" ? `<button type="button" class="secondary" data-edit-field="${f.id}">Edit</button><button type="button" class="secondary danger" data-delete-field="${f.id}">Delete</button>` : ""}</div></div>`).join("")}</div></div>`;
+  const filterDirectory = () => {
+    const query = view
+      .querySelector("#directorySearch")
+      .value.trim()
+      .toLowerCase();
+    const dept = view.querySelector("#directoryDepartment").value;
+    view
+      .querySelectorAll("[data-directory-field]")
+      .forEach(
+        (row) =>
+          (row.hidden = !(
+            row.dataset.directorySearch.includes(query) &&
+            (!dept || dept === row.dataset.directoryField)
+          )),
+      );
+  };
+  // Counts describe the same visible directory rows.
+  const updateDirectory = () => {
+    filterDirectory();
+    const rows = [...view.querySelectorAll("[data-directory-field]")];
+    view.querySelector("#directoryCount").textContent =
+      rows.filter((row) => !row.hidden).length +
+      " of " +
+      rows.length +
+      " employees";
+  };
+  view
+    .querySelectorAll("[data-open-ledger]")
+    .forEach(
+      (button) =>
+        (button.onclick = () =>
+          run(() =>
+            employeeLedgerPage(
+              view,
+              notice,
+              run,
+              button.dataset.openLedger,
+              () => peoplePage(view, notice, run, role),
+            ),
+          )),
+    );
+  view.querySelector("#directorySearch").oninput = updateDirectory;
+  view.querySelector("#directoryDepartment").onchange = updateDirectory;
+  updateDirectory();
   view.querySelectorAll("[data-link-buyer]").forEach((button) => {
     button.onclick = () =>
       run(async () => {
@@ -190,40 +294,9 @@ async function peoplePage(view, notice, run, role) {
       const person = people.find(
         (item) => item.id === button.dataset.editPerson,
       );
-      const name = prompt("Worker name:", person.name);
-      if (name === null) return;
-      const employeeCode = prompt(
-        "Employee code (optional):",
-        person.employee_code || "",
+      editEmployee(view, person, fields, notice, run, () =>
+        peoplePage(view, notice, run, role),
       );
-      if (employeeCode === null) return;
-      const fieldName = prompt(
-        `Department (${fields
-          .filter((field) => field.kind === "CREDIT")
-          .map((field) => field.name)
-          .join(", ")}):`,
-        person.field_name,
-      );
-      if (fieldName === null) return;
-      const selectedField = fields.find(
-        (field) =>
-          field.kind === "CREDIT" &&
-          field.name.toLowerCase() === fieldName.trim().toLowerCase(),
-      );
-      if (!selectedField)
-        return notice("Enter an existing payroll department name.", true);
-      run(async () => {
-        await request(`/paper/people/${person.id}`, {
-          method: "PATCH",
-          body: JSON.stringify({
-            name,
-            employeeCode,
-            fieldId: selectedField.id,
-          }),
-        });
-        await peoplePage(view, notice, run, role);
-        notice("Worker updated.");
-      });
     };
   });
   view.querySelectorAll("[data-delete-person]").forEach((button) => {
@@ -300,9 +373,8 @@ async function peoplePage(view, notice, run, role) {
 }
 
 async function debtMonitorPage(view, notice, run) {
-  const [people, slips, fields] = await Promise.all([
+  const [people, fields] = await Promise.all([
     request("/paper/people"),
-    request("/paper/slips"),
     request("/paper/fields"),
   ]);
   const sorted = [...people].sort(
@@ -316,10 +388,10 @@ async function debtMonitorPage(view, notice, run) {
   const debtors = people.filter(
     (person) => person.outstanding_minor > 0,
   ).length;
-  view.innerHTML = `<div class="page-head"><div><div class="eyebrow">WORKER BALANCES</div><h1>Debt monitor</h1><p>See every registered worker, their total, and every dated record.</p></div><span class="pill">${people.length} workers</span></div>
+  view.innerHTML = `<div class="page-head"><div><div class="eyebrow">WORKER BALANCES</div><h1>Employee ledgers</h1><p>Search registered employees and review their outstanding balances and original paper slips.</p></div><span class="pill">${people.length} workers</span></div>
     <div class="grid paper-kpis">${metric("Total", total, "Across all registered workers")}<div class="card paper-metric"><div class="eyebrow">Workers with a total</div><div class="metric">${debtors}</div><div class="muted">${debtors} of ${people.length} workers</div></div></div>
     <div class="card"><form id="debtMonitorSearch" class="inline"><label>Search by name, employee code, or department<input id="debtMonitorQuery" name="query" type="search" placeholder="Start typing to locate a worker" autocomplete="off"></label><button type="submit">Search</button></form></div>
-    <div class="card"><div class="table-wrap"><table><thead><tr><th>Worker</th><th>Employee code</th><th>Department</th><th>Total</th><th>Action</th></tr></thead><tbody id="debtMonitorRows"></tbody></table></div></div><div id="debtRecordResults"></div>`;
+    <div class="card"><div class="table-wrap"><table><thead><tr><th>Worker</th><th>Employee code</th><th>Current department</th><th>Outstanding</th><th>Actions</th></tr></thead><tbody id="debtMonitorRows"></tbody></table></div></div><div id="debtRecordResults"></div>`;
   const draw = () => {
     const query = $("#debtMonitorQuery").value.trim().toLowerCase();
     const matches = sorted.filter((person) =>
@@ -331,64 +403,35 @@ async function debtMonitorPage(view, notice, run) {
       ? matches
           .map(
             (person) =>
-              `<tr><td><strong>${esc(person.name)}</strong></td><td>${esc(person.employee_code || "—")}</td><td>${esc(person.field_name)}</td><td class="debt-value ${person.outstanding_minor > 0 ? "has-debt" : ""}">${pesos(person.outstanding_minor)}</td><td><button type="button" class="secondary" data-monitor-edit="${person.id}">Edit</button></td></tr>`,
+              `<tr><td><strong>${esc(person.name)}</strong><div class="record-identity">ID ${esc(person.id)}</div></td><td>${esc(person.employee_code || "—")}</td><td>${esc(person.field_name)}</td><td class="debt-value ${person.outstanding_minor > 0 ? "has-debt" : ""}">${pesos(person.outstanding_minor)}</td><td><button type="button" class="secondary" data-monitor-ledger="${person.id}">View ledger</button><button type="button" class="secondary" data-monitor-edit="${person.id}">Edit</button></td></tr>`,
           )
           .join("")
       : '<tr><td colspan="5"><div class="empty">No matching worker found.</div></td></tr>';
-    $("#debtRecordResults").innerHTML = query
-      ? matches
-          .map((person) => {
-            const records = slips.filter(
-              (slip) =>
-                slip.person_id === person.id ||
-                (!slip.person_id &&
-                  slip.field_id === person.field_id &&
-                  slip.display_name?.toLowerCase() ===
-                    person.name.toLowerCase()),
-            );
-            return `<div class="card"><div class="page-head"><div><h2>${esc(person.name)}</h2><p>${esc(person.field_name)} department</p></div><strong class="debt-value ${person.outstanding_minor > 0 ? "has-debt" : ""}">Total: ${pesos(person.outstanding_minor)}</strong></div><div class="table-wrap"><table><thead><tr><th>Exact date</th><th>Slip amount</th><th>Collected</th><th>Total</th></tr></thead><tbody>${records.length ? records.map((record) => `<tr><td>${esc(record.slip_date)}</td><td>${pesos(record.amount_minor)}</td><td>${pesos(record.collected_minor)}</td><td class="debt-value ${record.amount_minor - record.collected_minor > 0 ? "has-debt" : ""}">${pesos(record.amount_minor - record.collected_minor)}</td></tr>`).join("") : '<tr><td colspan="4" class="muted">No records for this person.</td></tr>'}</tbody></table></div></div>`;
-          })
-          .join("")
-      : '<div class="card empty">Search for a person to see all exact dates and records.</div>';
+    $("#debtRecordResults").innerHTML =
+      '<div class="empty">Choose View ledger to see the original purchases, payments and corrections for one employee.</div>';
+    view
+      .querySelectorAll("[data-monitor-ledger]")
+      .forEach(
+        (button) =>
+          (button.onclick = () =>
+            run(() =>
+              employeeLedgerPage(
+                view,
+                notice,
+                run,
+                button.dataset.monitorLedger,
+                () => debtMonitorPage(view, notice, run),
+              ),
+            )),
+      );
     view.querySelectorAll("[data-monitor-edit]").forEach((button) => {
       button.onclick = () => {
         const person = people.find(
           (item) => item.id === button.dataset.monitorEdit,
         );
-        const name = prompt("Worker name:", person.name);
-        if (name === null) return;
-        const employeeCode = prompt(
-          "Employee code (optional):",
-          person.employee_code || "",
+        editEmployee(view, person, fields, notice, run, () =>
+          debtMonitorPage(view, notice, run),
         );
-        if (employeeCode === null) return;
-        const departmentName = prompt(
-          `Department (${fields
-            .filter((field) => field.kind === "CREDIT")
-            .map((field) => field.name)
-            .join(", ")}):`,
-          person.field_name,
-        );
-        if (departmentName === null) return;
-        const department = fields.find(
-          (field) =>
-            field.kind === "CREDIT" &&
-            field.name.toLowerCase() === departmentName.trim().toLowerCase(),
-        );
-        if (!department)
-          return notice("Enter an existing payroll department name.", true);
-        run(async () => {
-          await request(`/paper/people/${person.id}`, {
-            method: "PATCH",
-            body: JSON.stringify({
-              name,
-              employeeCode,
-              fieldId: department.id,
-            }),
-          });
-          await debtMonitorPage(view, notice, run);
-          notice("Worker updated.");
-        });
       };
     });
   };
@@ -400,77 +443,358 @@ async function debtMonitorPage(view, notice, run) {
   draw();
 }
 
+function editEmployee(view, person, fields, notice, run, refresh) {
+  const previousFocus = document.activeElement;
+  view.querySelector("#employeeEditor")?.remove();
+  const editor = document.createElement("section");
+  editor.className = "card";
+  editor.id = "employeeEditor";
+  editor.innerHTML = `<h2>Edit employee</h2><p class="record-identity">ID ${esc(person.id)}</p><p>Changing the name or current department preserves original purchases, their recorded departments and permanent buyer link.</p><form id="employeeEditForm"><div class="inline"><label>Full name<input name="name" maxlength="120" value="${esc(person.name)}" required></label><label>Employee code<input name="employeeCode" value="${esc(person.employee_code || "")}"></label><label>Current department<select name="fieldId">${fields
+    .filter((f) => f.kind === "CREDIT")
+    .map(
+      (f) =>
+        `<option value="${esc(f.id)}" ${f.id === person.field_id ? "selected" : ""}>${esc(f.name)}</option>`,
+    )
+    .join(
+      "",
+    )}</select></label></div><div class="directory-actions"><button>Save employee</button><button type="button" class="secondary" id="cancelEmployeeEdit">Cancel</button></div></form>`;
+  view.firstElementChild.after(editor);
+  editor.querySelector("#cancelEmployeeEdit").onclick = () => {
+    editor.remove();
+    if (previousFocus?.isConnected) previousFocus.focus();
+  };
+  editor.querySelector("input").focus();
+  editor.querySelector("form").onsubmit = (event) => {
+    event.preventDefault();
+    const data = Object.fromEntries(new FormData(event.target));
+    run(async () => {
+      await request(`/paper/people/${person.id}`, {
+        method: "PATCH",
+        body: JSON.stringify(data),
+      });
+      await refresh();
+      notice("Employee updated. Original financial history was retained.");
+    });
+  };
+}
+
+async function employeeLedgerPage(view, notice, run, personId, back) {
+  const loading = document.createElement("div");
+  loading.className = "loading-panel";
+  loading.setAttribute("role", "status");
+  loading.textContent = "Loading original purchases and collections…";
+  view.replaceChildren(loading);
+  let data;
+  try {
+    data = await request(
+      `/paper/people/${encodeURIComponent(personId)}/ledger`,
+    );
+  } catch (error) {
+    if (loading.isConnected) {
+      loading.innerHTML =
+        '<p>The employee ledger could not load.</p><button id="retryLedger" class="secondary">Retry ledger</button>';
+      loading.querySelector("button").onclick = () =>
+        run(() => employeeLedgerPage(view, notice, run, personId, back));
+    }
+    throw error;
+  }
+  if (!loading.isConnected) return;
+  const { person, slips, collections } = data;
+  const slipById = new Map(slips.map((s) => [s.id, s]));
+  const events = [];
+  for (const s of slips) {
+    events.push({
+      id: s.id,
+      date: s.slip_date,
+      type: "Purchase",
+      amount: s.amount_minor,
+      department: s.field_name,
+      description: s.item_description,
+      reference: s.reference,
+    });
+    if (s.void_date)
+      events.push({
+        id: s.id + ":void",
+        date: s.void_date,
+        type: "Purchase reversal",
+        amount: -s.amount_minor,
+        department: s.field_name,
+        description: s.void_reason,
+        reference: s.reference,
+      });
+  }
+  for (const c of collections) {
+    const original = slipById.get(c.slip_id);
+    const reference = `${c.reference || ""}${c.reference ? " · " : ""}Purchase ${original?.slip_date || c.slip_id}`;
+    events.push({
+      id: c.id,
+      date: c.collection_date,
+      type: c.method === "PAYROLL" ? "Payroll collection" : "Cash collection",
+      amount: -c.amount_minor,
+      department: original?.field_name,
+      reference,
+    });
+    if (c.void_date)
+      events.push({
+        id: c.id + ":void",
+        date: c.void_date,
+        type: "Collection reversal",
+        amount: c.amount_minor,
+        department: original?.field_name,
+        description: c.void_reason,
+        reference,
+      });
+  }
+  events.sort(
+    (a, b) => b.date.localeCompare(a.date) || a.id.localeCompare(b.id),
+  );
+  view.innerHTML = `<div class="page-head"><div><h1>${esc(person.name)}</h1><p>Current department: ${esc(person.field_name)}</p><div class="record-identity">${esc(person.employee_code ? "Code: " + person.employee_code : "No employee code")} · ID ${esc(person.id)}</div></div><button class="secondary" id="backEmployeeLedger">Back to employees</button></div><div class="card"><p>Current outstanding balance</p><strong class="metric">${pesos(person.outstanding_minor)}</strong><p class="muted">All explicitly linked purchases for your staff account. Original purchase departments are shown below; they may differ from the employee's current department.</p></div><div class="card"><h2>Purchase and collection history</h2><p>Reversals appear as separate dated entries; original records remain visible.</p><div class="table-wrap" tabindex="0" role="region" aria-label="Employee financial history"><table><thead><tr><th>Business date</th><th>Entry</th><th>Original department</th><th>Description / reason</th><th>Reference</th><th class="money">Debt change</th></tr></thead><tbody>${events.map((e) => `<tr><td>${esc(e.date)}</td><td>${esc(e.type)}</td><td>${esc(e.department || "—")}</td><td class="description-text">${esc(e.description ?? "—")}</td><td>${esc(e.reference || "—")}</td><td class="money">${pesos(e.amount)}</td></tr>`).join("") || '<tr><td colspan="6"><div class="empty">No purchases or collections linked to this employee.</div></td></tr>'}</tbody></table></div></div>`;
+  view.querySelector("#backEmployeeLedger").onclick = () => run(back);
+  const heading = view.querySelector("h1");
+  heading.tabIndex = -1;
+  heading.focus({ preventScroll: true });
+}
+
 async function collectionsPage(view, notice, run) {
   const slips = (await request("/paper/slips")).filter(
-    (s) => s.field_kind === "CREDIT" && s.amount_minor > s.collected_minor,
+    (s) => s.field_kind === "CREDIT",
   );
-  view.innerHTML = `<div class="page-head"><div><div class="eyebrow">PAYROLL & PAYMENTS</div><h1>Collections</h1><p>Record each payroll deduction or partial cash payment against its original slip.</p></div></div><div class="card"><h2>Unpaid slips</h2>${slips.map((s) => `<div class="slip-row"><div><strong>${esc(s.display_name || "Unnamed slip")}</strong><div class="muted">${esc(s.field_name)} · ${esc(s.slip_date)} · ${esc(s.reference || "No reference")}</div><div class="muted">Original ${pesos(s.amount_minor)} · Remaining ${pesos(s.amount_minor - s.collected_minor)}</div></div><button class="secondary" data-collect="${s.id}">Collect</button></div>`).join("") || '<div class="empty">No unpaid slips.</div>'}</div><div id="collectionEditor"></div>`;
-  view.querySelectorAll("[data-collect]").forEach(
-    (button) =>
-      (button.onclick = () => {
-        const slip = slips.find((s) => s.id === button.dataset.collect);
-        $("#collectionEditor").innerHTML =
-          `<div class="card"><h2>Collect from ${esc(slip.display_name || "Unnamed slip")}</h2><p>Remaining on this slip: <strong>${pesos(slip.amount_minor - slip.collected_minor)}</strong></p><form id="collectForm"><label>Amount (₱)<input name="amount" type="number" min=".01" max="${((slip.amount_minor - slip.collected_minor) / 100).toFixed(2)}" step=".01" required></label><label>Method<select name="method"><option value="PAYROLL">Payroll deduction</option><option value="CASH">Cash payment</option></select></label><label>Collection date<input name="collectionDate" type="date" value="${today()}" required></label><label>Reference (optional)<input name="reference" placeholder="Payroll batch or receipt"></label><button>Record collection</button></form></div>`;
-        $("#collectionEditor").scrollIntoView({
-          behavior: "smooth",
-          block: "start",
-        });
-        let pendingCollection;
-        $("#collectForm").onsubmit = (event) => {
-          event.preventDefault();
-          run(async () => {
-            const data = Object.fromEntries(new FormData(event.target));
-            const payload = JSON.stringify({
-              slipId: slip.id,
-              amountMinor: centavos(data.amount),
-              method: data.method,
-              collectionDate: data.collectionDate,
-              reference: data.reference,
-            });
-            if (!pendingCollection || pendingCollection.payload !== payload)
-              pendingCollection = { payload, key: crypto.randomUUID() };
-            const button = event.target.querySelector("button");
-            if (button.disabled) return;
-            button.disabled = true;
-            try {
-              await request("/paper/collections", {
-                method: "POST",
-                body: payload,
-                headers: { "Idempotency-Key": pendingCollection.key },
-              });
-              await collectionsPage(view, notice, run);
-              notice("Collection recorded.");
-            } finally {
-              button.disabled = false;
-            }
+  const end = today();
+  const start = weekStart(end);
+  let settlementRange = dateRange("Week", end);
+  const remaining = (s) => s.amount_minor - s.collected_minor;
+  const sum = (rows) => rows.reduce((total, s) => total + remaining(s), 0);
+  const overall = new Map();
+  for (const slip of slips) {
+    const key = slip.person_id || slip.id;
+    overall.set(key, (overall.get(key) || 0) + remaining(slip));
+  }
+  view.innerHTML = `<div class="page-head"><div><h1>Weekly settlement</h1><p>Current balances. Purchases this week: ${esc(start)} through ${esc(end)}. Payments may be recorded on any day.</p></div></div>${periodControls("settlementPeriod", end)}<label><input id="settlementUseDates" type="checkbox">Filter by purchase dates (leave off to include carried-forward debt)</label><div class="grid paper-kpis" id="settlementTotals"></div><div class="card"><div class="inline"><label>Search employee or item<input id="settlementSearch" type="search"></label><label>Purchase department<select id="settlementDepartment"><option value="">All departments</option>${[...new Map(slips.map((s) => [s.field_id, s.field_name]))].map(([id, name]) => `<option value="${esc(id)}">${esc(name)}</option>`).join("")}</select></label><label>Payment status<select id="settlementStatus"><option value="OPEN">Unpaid and partially paid</option><option value="ALL">All active slips</option><option value="PAID">Fully paid</option><option value="PARTIAL">Partially paid</option></select></label></div><p id="settlementCount"></p><div id="collectionRows"></div><p class="muted">Filtered subtotals reflect the visible slips. Overall employee balances include all active slips, including future-dated purchases. Free-text slips remain unassigned. Reversed records are available in correction history. Use Financial reports for historical as-of balances.</p></div><div id="collectionEditor"></div>`;
+  const filterSettlement = () => {
+    const query = view
+      .querySelector("#settlementSearch")
+      .value.trim()
+      .toLowerCase();
+    const dept = view.querySelector("#settlementDepartment").value;
+    const status = view.querySelector("#settlementStatus").value;
+    const visible = slips.filter((s) => {
+      const matches =
+        [
+          s.display_name,
+          s.current_person_name,
+          s.employee_code,
+          s.field_name,
+          s.item_description,
+          s.slip_date,
+          s.person_id,
+        ]
+          .join(" ")
+          .toLowerCase()
+          .includes(query) &&
+        (!dept || s.field_id === dept);
+      const inRange =
+        !view.querySelector("#settlementUseDates").checked ||
+        (s.slip_date >= settlementRange.from &&
+          s.slip_date <= settlementRange.to);
+      return (
+        matches &&
+        inRange &&
+        (status === "ALL" ||
+          (status === "PAID"
+            ? remaining(s) === 0
+            : status === "PARTIAL"
+              ? s.collected_minor > 0 && remaining(s) > 0
+              : remaining(s) > 0))
+      );
+    });
+    const earlier = visible.filter((s) => s.slip_date < start);
+    const current = visible.filter(
+      (s) => s.slip_date >= start && s.slip_date <= end,
+    );
+    const later = visible.filter((s) => s.slip_date > end);
+    view.querySelector("#settlementTotals").innerHTML =
+      metric(
+        "Earlier purchases unpaid",
+        sum(earlier),
+        "Visible purchases before this Monday",
+      ) +
+      metric(
+        "This week's purchases unpaid",
+        sum(current),
+        "Visible purchases Monday through today",
+      ) +
+      metric(
+        "Future-dated purchases unpaid",
+        sum(later),
+        "Visible purchases after today",
+      ) +
+      metric(
+        "Total currently outstanding",
+        sum(visible),
+        "Filtered subtotal, including future-dated purchases",
+      );
+    view.querySelector("#settlementCount").textContent =
+      visible.length +
+      " matching active slip(s) · " +
+      visible.filter((s) => remaining(s) === 0).length +
+      " fully paid · " +
+      visible.filter((s) => s.collected_minor > 0 && remaining(s) > 0).length +
+      " partially paid";
+    const groups = new Map();
+    for (const slip of visible) {
+      const key = slip.person_id || slip.id;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(slip);
+    }
+    view.querySelector("#collectionRows").innerHTML =
+      [...groups]
+        .map(
+          ([key, group]) =>
+            `<section class="settlement-group"><div class="settlement-heading"><div><strong>${esc(group[0].current_person_name || group[0].display_name || "Unnamed slip")}</strong><div class="muted">${group[0].person_id ? (group[0].employee_code ? "Code: " + esc(group[0].employee_code) + " · " : "") + "Employee ID: " + esc(group[0].person_id) : "Unassigned handwritten slip"}</div></div><div>Filtered subtotal: ${pesos(sum(group))}<br>${group[0].person_id ? "Overall employee balance" : "Slip balance"}: ${pesos(overall.get(key))}</div></div>${group
+              .sort((a, b) => a.slip_date.localeCompare(b.slip_date))
+              .map(
+                (s) =>
+                  `<div class="slip-row"><div><strong>${esc(s.slip_date)}</strong><div class="muted">${esc(s.field_name)} · ${s.slip_date < start ? "Earlier purchase" : s.slip_date > end ? "Future-dated purchase" : "This week's purchase"} · ${remaining(s) === 0 ? "Fully paid" : s.collected_minor > 0 ? "Partially paid" : "Unpaid"}</div><div>${esc(s.item_description ?? "")}</div><div class="muted">Original ${pesos(s.amount_minor)} · Collected ${pesos(s.collected_minor)} · Remaining ${pesos(remaining(s))}</div></div>${remaining(s) > 0 ? `<button class="secondary" data-collect="${esc(s.id)}">Collect</button>` : ""}</div>`,
+              )
+              .join("")}</section>`,
+        )
+        .join("") || '<div class="empty">No matching slips.</div>';
+    bindCollectionButtons();
+  };
+  view.querySelector("#settlementSearch").oninput = filterSettlement;
+  view.querySelector("#settlementDepartment").onchange = filterSettlement;
+  view.querySelector("#settlementStatus").onchange = filterSettlement;
+  view.querySelector("#settlementUseDates").onchange = filterSettlement;
+  const bindCollectionButtons = () => {
+    view.querySelectorAll("[data-collect]").forEach(
+      (button) =>
+        (button.onclick = () => {
+          if (view.querySelector("#collectForm[data-pending=true]"))
+            return notice(
+              "Resolve the pending collection by retrying it first.",
+              true,
+            );
+          const slip = slips.find((s) => s.id === button.dataset.collect);
+          $("#collectionEditor").innerHTML =
+            `<div class="card"><h2>Collect from ${esc(slip.display_name || "Unnamed slip")}</h2><p class="record-identity">${slip.person_id ? "Employee ID: " + esc(slip.person_id) : "Unassigned handwritten slip"} · Original purchase ${esc(slip.slip_date)} · ${esc(slip.field_name)}</p><p>Remaining on this slip: <strong>${pesos(slip.amount_minor - slip.collected_minor)}</strong></p><form id="collectForm"><label>Amount (₱)<input name="amount" type="number" min=".01" max="${((slip.amount_minor - slip.collected_minor) / 100).toFixed(2)}" step=".01" value="${((slip.amount_minor - slip.collected_minor) / 100).toFixed(2)}" required></label><label>Method<select name="method"><option value="PAYROLL">Payroll deduction</option><option value="CASH">Cash payment</option></select></label><label>Collection date<input name="collectionDate" type="date" value="${today()}" required></label><label>Reference (optional)<input name="reference" placeholder="Payroll batch or receipt"></label><div class="directory-actions"><button>Record collection</button><button id="payFull" type="button" class="secondary">Use full remaining amount</button></div><p class="muted">A smaller amount records a partial payment against this original slip.</p></form><button id="resolveCollection" type="button" class="secondary" hidden>Resolve save status</button></div>`;
+          $("#collectionEditor").scrollIntoView({
+            behavior: "smooth",
+            block: "start",
           });
-        };
-      }),
+          $("#payFull").onclick = () => {
+            const input = $('#collectForm [name="amount"]');
+            input.value = (
+              (slip.amount_minor - slip.collected_minor) /
+              100
+            ).toFixed(2);
+            input.focus();
+          };
+          $("#resolveCollection").onclick = () =>
+            window.dispatchEvent(new CustomEvent("canteen:recover-submission"));
+          $('#collectForm [name="amount"]').focus();
+          let pendingCollection;
+          $("#collectForm").onsubmit = (event) => {
+            event.preventDefault();
+            run(async () => {
+              const form = event.target;
+              const data = Object.fromEntries(new FormData(form));
+              const payload =
+                pendingCollection?.payload ||
+                JSON.stringify({
+                  slipId: slip.id,
+                  amountMinor: centavos(data.amount),
+                  method: data.method,
+                  collectionDate: data.collectionDate,
+                  reference: data.reference,
+                });
+              if (pendingCollection && pendingCollection.payload !== payload)
+                throw Error(
+                  "Retry the exact pending collection before making changes.",
+                );
+              const retrying = Boolean(pendingCollection);
+              if (!pendingCollection) {
+                const data = JSON.parse(payload);
+                if (
+                  !confirm(
+                    `Record ${pesos(data.amountMinor)} by ${data.method === "CASH" ? "cash" : "payroll"} on ${data.collectionDate} against the ${slip.slip_date} purchase?`,
+                  )
+                )
+                  return;
+                pendingCollection = { payload, key: crypto.randomUUID() };
+              }
+              const button = event.target.querySelector("button");
+              if (button.disabled) return;
+              button.disabled = true;
+              $("#payFull").disabled = true;
+              form.dataset.pending = "true";
+              form
+                .querySelectorAll("input,select")
+                .forEach((el) => (el.disabled = true));
+              try {
+                await submitFinancial(
+                  "COLLECTION",
+                  payload,
+                  pendingCollection.key,
+                );
+              } catch (error) {
+                if (error.cancelled || (!retrying && error.confirmedFailure)) {
+                  pendingCollection = null;
+                  $("#payFull").disabled = false;
+                  button.textContent = "Record collection";
+                  $("#resolveCollection").hidden = true;
+                  form.dataset.pending = "false";
+                  form
+                    .querySelectorAll("input,select")
+                    .forEach((el) => (el.disabled = false));
+                } else {
+                  button.textContent = "Retry same collection";
+                  $("#resolveCollection").hidden = false;
+                }
+                button.disabled = false;
+                throw error;
+              }
+              form.dataset.pending = "false";
+              pendingCollection = null;
+              button.textContent = "Recorded";
+              try {
+                await collectionsPage(view, notice, run);
+                notice("Collection recorded.");
+              } catch {
+                notice(
+                  "Collection recorded. Reopen Weekly settlement to refresh balances.",
+                );
+                view
+                  .querySelectorAll("[data-collect]")
+                  .forEach((el) => (el.disabled = true));
+              }
+            });
+          };
+        }),
+    );
+  };
+  await bindPeriod(
+    view,
+    "settlementPeriod",
+    (range) => {
+      settlementRange = range;
+      filterSettlement();
+    },
+    (message) => notice(message, true),
+    false,
   );
 }
 
 async function reportPage(view, notice, run) {
-  const start = weekStart(today());
-  view.innerHTML = `<div class="page-head"><div><div class="eyebrow">INCOME REPORT</div><h1>Weekly & part-week</h1><p>Choose any dates to see sales and collections for only that part of the week.</p></div></div><div class="card"><div class="report-presets"><button class="secondary" id="thisWeek">This week</button><button class="secondary" id="lastWeek">Last week</button></div><form id="paperReportForm" class="inline"><label>From<input name="from" type="date" value="${start}" required></label><label>To<input name="to" type="date" value="${today()}" required></label><button>Run report</button></form></div><div id="paperReportResult"></div>`;
-  const runReport = () =>
-    run(async () => {
-      const { from, to } = Object.fromEntries(
-        new FormData($("#paperReportForm")),
-      );
-      const r = await request(
-        `/paper/report?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
-      );
-      $("#paperReportResult").innerHTML =
-        `<div class="grid">${metric("Slip sales", r.salesMinor, "Recorded in exact date range")}${metric("Collected", r.collectedMinor, "Received in exact date range")}${metric("Cash", r.cashMinor, "Cash slips and payments")}${metric("Payroll", r.payrollMinor, "Deductions received")}</div><div class="card"><h2>Department breakdown</h2><button type="button" class="secondary" id="exportReport">Download CSV</button><div class="table-wrap"><table><thead><tr><th>Department</th><th>Slip sales</th><th>Collected</th><th>Total as of ${esc(to)}</th></tr></thead><tbody>${r.fields.map((f) => `<tr><td>${esc(f.name)}</td><td>${pesos(f.salesMinor)}</td><td>${pesos(f.collectedMinor)}</td><td>${pesos(f.outstandingMinor)}</td></tr>`).join("")}</tbody></table></div></div>`;
-      $("#exportReport").onclick = async () => {
-        await run(async () => {
-          const values = new FormData($("#paperReportForm"));
-          const r = await request(
-            "/paper/report?from=" +
-              encodeURIComponent(values.get("from")) +
-              "&to=" +
-              encodeURIComponent(values.get("to")),
-          );
+  view.innerHTML = `<div class="page-head"><div><h1>Financial reports</h1><p>Review purchases, collections and balances for any reporting period.</p></div></div>${periodControls("paperReportForm")}<div id="paperReportResult" aria-live="polite">Loading report…</div>`;
+  await bindPeriod(
+    view,
+    "paperReportForm",
+    (r) => {
+      view.querySelector("#paperReportResult").innerHTML =
+        `<p class="period-caption">${esc(r.from)} – ${esc(r.to)}</p><div class="grid paper-kpis">${metric("Purchases", r.salesMinor, "In selected period")}${metric("Collected", r.collectedMinor, "In selected period")}${metric("Cash", r.cashMinor, "Cash slips and payments")}${metric("Payroll", r.payrollMinor, "Deductions received")}</div><div class="card"><div class="page-head"><h2>Department breakdown</h2><button type="button" class="secondary" id="exportReport">Download CSV</button></div><div class="table-wrap"><table><thead><tr><th>Department</th><th>Purchases</th><th>Collected</th><th>Outstanding as of ${esc(r.to)}</th></tr></thead><tbody>${r.fields.map((f) => `<tr><td>${esc(f.name)}</td><td>${pesos(f.salesMinor)}</td><td>${pesos(f.collectedMinor)}</td><td>${pesos(f.outstandingMinor)}</td></tr>`).join("")}</tbody></table></div></div>`;
+      notice("");
+      view.querySelector("#exportReport").onclick = () =>
+        run(async () => {
           const quote = (value) =>
             '"' + String(value).replaceAll('"', '""') + '"';
           const rows = [
@@ -509,23 +833,13 @@ async function reportPage(view, notice, run) {
           link.click();
           URL.revokeObjectURL(url);
         });
-      };
-    });
-  $("#paperReportForm").onsubmit = (event) => {
-    event.preventDefault();
-    runReport();
-  };
-  $("#thisWeek").onclick = () => {
-    $("[name=from]").value = start;
-    $("[name=to]").value = today();
-    runReport();
-  };
-  $("#lastWeek").onclick = () => {
-    $("[name=from]").value = addDays(start, -7);
-    $("[name=to]").value = addDays(start, -1);
-    runReport();
-  };
-  runReport();
+    },
+    (message) => {
+      view.querySelector("#paperReportResult").textContent =
+        "Could not load report. Apply dates to retry.";
+      notice(message, true);
+    },
+  );
 }
 
 async function correctionsPage(view, notice, run) {
@@ -544,7 +858,7 @@ async function correctionsPage(view, notice, run) {
     records
       .map(
         (r) =>
-          `<div class="card"><strong>${esc(r.type)} ? ${pesos(r.amount_minor)}</strong><p>${esc(r.date)} ? ${esc(r.reference || r.person_name || r.id)}</p>${reversed.has(r.id) ? '<span class="pill">Reversed</span>' : `<button data-correct="${r.id}">Reverse entry</button>`}</div>`,
+          `<div class="card"><strong>${esc(r.type)} · ${pesos(r.amount_minor)}</strong><p>${esc(r.date)} · ${esc(r.reference || r.person_name || r.id)}</p><div class="description-text">${esc(r.item_description ?? "")}</div>${reversed.has(r.id) ? '<span class="pill">Reversed</span>' : `<button data-correct="${r.id}">Reverse entry</button>`}</div>`,
       )
       .join("");
   view.querySelectorAll("[data-correct]").forEach(
