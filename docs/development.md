@@ -6,6 +6,8 @@
 | --- | --- |
 | `src/server.js` | HTTP routes, local SQLite schema, sessions, and role checks |
 | `src/finance.js` | Integer money, tender, balance, and drawer rules |
+| `src/paper-contract.js` | Shared submission identity and exact description validation |
+| `web/submission-recovery.js` | Account-scoped opaque recovery metadata and receipt lookup |
 | `src/paper.js` | Paper fields, people, slips, collections, and period totals |
 | `web/index.html` | Login and application shell |
 | `web/style.css`, `web/theme.css` | Base layout and visual theme |
@@ -68,3 +70,9 @@ npm.cmd run format:check
 Run `npm.cmd install` before the formatting check. Integration tests launch a separate
 server with a temporary SQLite database and exercise login, account creation and
 editing, checkout, debt settlement, reporting, voids, and static asset delivery.
+
+Phase 2 changes and deferred verification are documented in [phase2-integrity.md](phase2-integrity.md).
+
+Phase 3 adds durable, audited server cancellation and owner-scoped employee history. See [operations](phase3-operations.md) and the [proposed verification plan](phase3-verification-plan.md); final runtime testing remains deferred.
+
+Phase 4 local QA results, fixes, exact commands, screenshots and release recommendation are recorded in [phase4-report.md](phase4-report.md) and [phase4-results.json](phase4-results.json). Deployment remains subject to architect approval.
