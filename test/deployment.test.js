@@ -13,6 +13,20 @@ test("production startup refuses an ephemeral SQLite database", () => {
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /DATABASE_URL is required/);
 });
+test("malformed database URL errors do not disclose credentials", () => {
+  const privateValue = "a-password-not-a-url";
+  assert.throws(
+    () => databaseConfig({ DATABASE_URL: privateValue }),
+    (error) => {
+      assert.match(error.message, /valid PostgreSQL connection string/);
+      assert.ok(!error.stack.includes(privateValue));
+      assert.ok(!("input" in error));
+      assert.ok(!("cause" in error));
+      return true;
+    },
+  );
+});
+
 test("database URLs cannot override verified TLS", () => {
   const result = databaseConfig({
     DATABASE_URL:

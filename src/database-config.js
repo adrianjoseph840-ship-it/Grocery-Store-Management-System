@@ -1,7 +1,15 @@
 /** Keep TLS verification under application control, including for URLs with sslmode. */
 export function databaseConfig(env = process.env) {
   if (!env.DATABASE_URL) throw new Error("DATABASE_URL is required");
-  const url = new URL(env.DATABASE_URL);
+  let url;
+  try {
+    url = new URL(env.DATABASE_URL);
+  } catch {
+    // Node URL errors include the original input, which could be a password.
+    throw new Error(
+      "DATABASE_URL must be a valid PostgreSQL connection string",
+    );
+  }
   if (!["postgres:", "postgresql:"].includes(url.protocol))
     throw new Error("DATABASE_URL must be a PostgreSQL connection string");
   if (env.NODE_ENV === "production" && env.DATABASE_SSL === "0")
