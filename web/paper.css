@@ -203,3 +203,179 @@
     justify-content: flex-start;
   }
 }
+
+/* Purchase and settlement workspaces */
+.report-presets {
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.report-presets button {
+  padding: 8px 14px;
+  min-height: 38px;
+}
+.report-presets .selected-period {
+  background: #176d4d;
+  color: white;
+}
+.period-caption {
+  font-size: 0.85rem;
+  font-weight: 650;
+  color: #526a60;
+  margin: 0 0 12px;
+}
+.period-card .inline label {
+  margin-bottom: 0;
+}
+.paper-kpis {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.paper-kpis .card {
+  min-height: 120px;
+  margin-bottom: 0;
+}
+.field-track > div {
+  background: #278360;
+}
+.field-track > div.negative {
+  background: #b45309;
+}
+.settlement-group {
+  border: 1px solid #dce5e0;
+  border-radius: 10px;
+  margin-bottom: 12px;
+  padding: 12px;
+}
+.settlement-heading {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid #e5eee8;
+}
+.sheet-items,
+.sheet-description {
+  min-width: 220px !important;
+}
+.sheet-table {
+  min-width: 880px;
+}
+[hidden] {
+  display: none !important;
+}
+@media (max-width: 600px) {
+  .paper-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .paper-kpis .paper-metric {
+    min-height: 100px;
+  }
+  .report-presets button {
+    flex: 1 1 auto;
+  }
+  .period-card .inline label {
+    min-width: 110px;
+  }
+  .sheet-actions {
+    gap: 8px;
+  }
+  .sheet-total {
+    margin-left: 0;
+    flex: 1 1 100%;
+    justify-content: space-between;
+  }
+}
+
+.sheet-person-name small {
+  display: block;
+  margin-top: 4px;
+}
+.slip-item-text {
+  max-width: 260px;
+  overflow-wrap: anywhere;
+}
+.settlement-heading strong {
+  overflow-wrap: anywhere;
+}
+
+/* Operational entry and settlement controls. */
+.sheet-scroll {
+  max-height: 60vh;
+}
+.sheet-scroll thead th {
+  z-index: 1;
+}
+.sheet-table .sheet-remove {
+  min-height: 44px;
+  min-width: 44px;
+}
+.sheet-table .sheet-person-name {
+  min-width: 210px;
+  max-width: 290px;
+}
+.roster-tools {
+  margin-top: 16px;
+  padding: 12px;
+  border: 1px solid #d7e1db;
+  border-radius: 8px;
+  background: #f7f9f8;
+}
+.roster-tools label {
+  margin-bottom: 0;
+}
+#sheetError:empty {
+  display: none;
+}
+#sheetReview {
+  border-top: 1px solid #d7e1db;
+  padding-top: 16px;
+  margin-top: 20px;
+}
+#resolveSheet,
+#resolveCollection {
+  margin-top: 12px;
+}
+.settlement-heading {
+  flex-wrap: wrap;
+}
+.settlement-heading > div {
+  min-width: 0;
+}
+.settlement-group .slip-row > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.paper-metric {
+  border-top-color: #14543d;
+}
+.field-track > div {
+  background: #1c6b4d;
+}
+@media (max-width: 600px) {
+  .settlement-group .slip-row {
+    flex-wrap: wrap;
+  }
+  .settlement-group .slip-row > button {
+    width: 100%;
+  }
+  .sheet-actions > button {
+    flex: 1 1 140px;
+  }
+  .sheet-scroll {
+    max-height: 65vh;
+  }
+}
+@media (max-width: 380px) {
+  .paper-kpis {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+body:not(.login-mode) #nav {
+  overflow-y: auto;
+}
+@media (max-width: 760px) {
+  #nav.is-open button {
+    white-space: normal;
+  }
+}
