@@ -134,6 +134,20 @@ async function showApp() {
         `<button data-tab="${tab}" ${i ? "" : 'aria-current="page"'} class="${i ? "" : "active"}">${navLabels[tab] || tab}</button>`,
     )
     .join("");
+  const mobile = $("#mobileNav");
+  const shortcuts = { Dashboard: "Home", "Paper slips": "Purchases", Collections: "Payments", "Debt monitor": "Balances", Verify: "Verify", "My account": "Account", "My profile": "Profile" };
+  mobile.innerHTML = tabs.filter(tab => shortcuts[tab]).filter(tab => !["ADMIN", "CASHIER"].includes(me.role) || tab !== "My profile").map(tab => `<button type="button" data-shortcut="${tab}">${shortcuts[tab]}</button>`).join("");
+  mobile.hidden = false;
+  const syncMobile = tab => mobile.querySelectorAll("button").forEach(button => {
+    if (button.dataset.shortcut === tab) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  });
+  syncMobile(tabs[0]);
+  mobile.onclick = event => {
+    const button = event.target.closest("button[data-shortcut]");
+    if (!button || button.disabled) return;
+    [...$("#nav").querySelectorAll("button")].find(item => item.dataset.tab === button.dataset.shortcut)?.click();
+  };
   $("#navToggle").onclick = () => {
     const open = $("#nav").classList.toggle("is-open");
     $("#navToggle").setAttribute("aria-expanded", String(open));
@@ -148,6 +162,7 @@ async function showApp() {
       $("#nav").classList.remove("is-open");
       $("#navToggle").setAttribute("aria-expanded", "false");
       $("#navToggle").textContent = "Menu · " + e.target.textContent;
+      syncMobile(e.target.dataset.tab);
       render(e.target.dataset.tab);
     }
   };
@@ -157,6 +172,7 @@ function showRequiredPasswordChange() {
   $("#identity").innerHTML =
     `${esc(me.name)} <button class="secondary" id="logout">Log out</button>`;
   $("#nav").innerHTML = "";
+  $("#mobileNav").hidden = true;
   $("#notice").textContent = "";
   $("#view").innerHTML =
     `<div class="card password-change-card"><div class="eyebrow">ACCOUNT SECURITY</div><h1>Create your own password</h1><p>Your administrator gave you a temporary password. Change it before using the canteen system.</p><form id="requiredPasswordForm"><label>Temporary password<input name="currentPassword" type="password" autocomplete="current-password" required></label><label>New password (12+ characters)<input name="newPassword" type="password" minlength="12" autocomplete="new-password" required></label><label>Confirm new password<input name="confirmPassword" type="password" minlength="12" autocomplete="new-password" required></label><button class="full-width">Change password and continue</button></form><p id="passwordChangeError" class="error" role="alert" hidden></p></div>`;
@@ -187,8 +203,8 @@ function showRequiredPasswordChange() {
 }
 async function render(tab) {
   $("#view").setAttribute("aria-busy", "true");
-  $("#nav")
-    .querySelectorAll("button")
+  document
+    .querySelectorAll("#nav button, #mobileNav button")
     .forEach((button) => (button.disabled = true));
   notice("");
   $("#view").innerHTML =
@@ -236,8 +252,8 @@ async function render(tab) {
       heading.tabIndex = -1;
       heading.focus({ preventScroll: true });
     }
-    $("#nav")
-      .querySelectorAll("button")
+    document
+      .querySelectorAll("#nav button, #mobileNav button")
       .forEach((button) => (button.disabled = false));
   }
 }
@@ -742,6 +758,18 @@ window.addEventListener("canteen:recover-submission", () => {
   const dashboard = $('#nav [data-tab="Dashboard"]');
   dashboard?.classList.add("active");
   dashboard?.setAttribute("aria-current", "page");
+
+  document.querySelectorAll("#mobileNav button").forEach(button => {
+    if (button.dataset.shortcut === "Dashboard") {
+      button.setAttribute("aria-current", "page");
+    } else {
+      button.removeAttribute("aria-current");
+    }
+  });
+
+  $("#nav").classList.remove("is-open");
+  $("#navToggle").setAttribute("aria-expanded", "false");
+  $("#navToggle").textContent = "Menu · Dashboard";
   render("Dashboard");
 });
 boot();

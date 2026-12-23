@@ -1,4 +1,4 @@
-const CACHE = "canteen-shell-v2-p3";
+const CACHE = "canteen-shell-v2.1-release";
 const SHELL = [
   "/",
   "/index.html",

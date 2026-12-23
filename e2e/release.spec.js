@@ -4,7 +4,7 @@ test("complete paper workflow, buyer statement, guard lookup and installed app a
   page,
   request,
 }, testInfo) => {
-  const suffix = testInfo.project.name;
+  const suffix = `${testInfo.project.name}-${crypto.randomUUID().slice(0, 8)}`;
   const navigate = async (name) => {
     const tab = page
       .locator("#nav")
@@ -56,6 +56,139 @@ test("complete paper workflow, buyer statement, guard lookup and installed app a
   await page.locator("#loginForm [name=password]").fill("BrowserAdmin12345");
   await page.locator("#loginForm button").click();
   await expect(page.locator("#dashboardContent")).toBeVisible();
+
+  // V2.1 dashboard acceptance checks
+  const dashboard = page.locator("#dashboardContent");
+  const quickActions = page.locator(".dashboard-actions");
+
+  await expect(quickActions).toBeVisible();
+  await expect(dashboard.locator(".paper-metric")).toHaveCount(4);
+
+  for (const label of [
+    "Purchases",
+    "Payments collected",
+    "Outstanding as of end date",
+    "Payroll deductions",
+  ]) {
+    await expect(
+      dashboard.locator(".paper-metric .eyebrow")
+        .getByText(label, { exact: true })
+    ).toBeVisible();
+  }
+
+  for (const [label, tab] of [
+    ["Record purchases", "Paper slips"],
+    ["Weekly settlement", "Collections"],
+    ["Employees", "People & departments"],
+    ["View reports", "Weekly report"],
+  ]) {
+    const action = quickActions.getByRole("button", { name: label });
+    await expect(action).toBeVisible();
+    await action.click();
+
+    await expect(page.locator(`#nav button[data-tab="${tab}"]`))
+      .toHaveAttribute("aria-current", "page");
+
+    await expect(page.locator("#view"))
+      .toHaveAttribute("aria-busy", "false");
+
+    await page.locator('#nav button[data-tab="Dashboard"]')
+      .evaluate(button => button.click());
+
+    await expect(page.locator("#view"))
+      .toHaveAttribute("aria-busy", "false");
+
+    await expect(dashboard.locator(".paper-metric")).toHaveCount(4);
+  }
+
+  for (const period of ["Day", "Week", "Last week", "Month", "Year", "Custom"]) {
+    await expect(
+      page.locator(`.report-presets button[data-period="${period}"]`)
+    ).toBeVisible();
+  }
+
+  if (testInfo.project.name === "mobile") {
+    expect(await page.evaluate(() =>
+      document.documentElement.scrollWidth <= window.innerWidth
+    )).toBe(true);
+  }
+
+
+      // V2.1 viewport and accessibility verification
+    if (testInfo.project.name === "mobile") {
+      const mobileNavigation = page.locator("#mobileNav");
+
+      await expect(mobileNavigation).toBeVisible();
+      await expect(mobileNavigation).toHaveCSS("position", "fixed");
+
+      for (const position of [0, 500, 100000]) {
+        await page.evaluate(y => window.scrollTo(0, y), position);
+
+        await expect.poll(async () => {
+          return mobileNavigation.evaluate(element =>
+            Math.abs(
+              element.getBoundingClientRect().bottom -
+              window.innerHeight
+            )
+          );
+        }).toBeLessThanOrEqual(2);
+      }
+
+      await page.evaluate(() => window.scrollTo(0, 0));
+
+      const skipLink = page.locator(".skip-link");
+
+      await skipLink.focus();
+      await expect(skipLink).toBeFocused();
+      await expect(skipLink).toHaveCSS("top", "12px");
+
+      await page.keyboard.press("Enter");
+      await expect(page.locator("#view")).toBeFocused();
+
+      await expect(skipLink).toHaveCSS(
+        "clip-path", "inset(50%)"
+      );
+    }
+
+// V2.1 mobile navigation acceptance checks
+  const mobileNav = page.locator("#mobileNav");
+
+  if (testInfo.project.name === "mobile") {
+    await expect(mobileNav).toBeVisible();
+
+    for (const label of ["Home", "Purchases", "Balances", "Payments"]) {
+      await expect(
+        mobileNav.getByRole("button", { name: label, exact: true })
+      ).toBeVisible();
+    }
+
+    await expect(
+      mobileNav.getByRole("button", { name: "Home", exact: true })
+    ).toHaveAttribute("aria-current", "page");
+
+    for (const [label, tab] of [
+      ["Purchases", "Paper slips"],
+      ["Payments", "Collections"],
+      ["Balances", "Debt monitor"],
+      ["Home", "Dashboard"],
+    ]) {
+      const shortcut = mobileNav.getByRole("button", {
+        name: label,
+        exact: true,
+      });
+
+      await shortcut.click();
+      await expect(shortcut).toHaveAttribute("aria-current", "page");
+      await expect(page.locator(`#nav button[data-tab="${tab}"]`))
+        .toHaveAttribute("aria-current", "page");
+      await expect(page.locator("#view")).toHaveAttribute("aria-busy", "false");
+    }
+
+    await expect(page.locator("#dashboardContent")).toBeVisible();
+  } else {
+    await expect(mobileNav).toBeHidden();
+  }
+
   if (await page.locator("#navToggle").isVisible())
     await expect(page.locator("#navToggle")).toHaveAttribute(
       "aria-expanded",
@@ -101,6 +234,49 @@ test("complete paper workflow, buyer statement, guard lookup and installed app a
   await row.locator(".sheet-amount").fill("100.00");
   const description = "Rice, chicken & juice <snack>";
   await row.locator(".sheet-items").fill(description);
+
+  // V2.1 unsaved purchase navigation protection
+  if (testInfo.project.name === "mobile") {
+    await expect(page.locator("#sheetForm"))
+      .toHaveAttribute("data-dirty", "true");
+
+    const homeShortcut = page.locator("#mobileNav")
+      .getByRole("button", { name: "Home", exact: true });
+
+    const confirmation = page.waitForEvent("dialog");
+
+    const navigationAttempt = homeShortcut.click();
+
+    const dialog = await confirmation;
+
+    expect(dialog.message()).toContain(
+      "Discard unsaved paper slips?"
+    );
+
+    await dialog.dismiss();
+    await navigationAttempt;
+
+    await expect(page.locator("#sheetForm")).toBeVisible();
+
+    await expect(row.locator(".sheet-amount"))
+      .toHaveValue("100.00");
+
+    await expect(row.locator(".sheet-items"))
+      .toHaveValue(description);
+
+    await expect(
+      page.locator("#mobileNav")
+        .getByRole("button", {
+          name: "Purchases",
+          exact: true
+        })
+    ).toHaveAttribute("aria-current", "page");
+
+    await expect(
+      page.locator('#nav [data-tab="Paper slips"]')
+    ).toHaveAttribute("aria-current", "page");
+  }
+
   // Extra rows can identify a registered employee rather than storing a
   // misleading unlinked name for their additional handwritten slips.
   const extraRow = page.locator("#sheetRows tr").last();
@@ -111,6 +287,62 @@ test("complete paper workflow, buyer statement, guard lookup and installed app a
   await page.locator("#sheetFixedField").selectOption(anotherField.id);
   await expect(page.locator("#sheetFixedField")).toHaveValue(field.id);
   await expect(row.locator(".sheet-items")).toHaveValue(description);
+
+  // V2.1 purchase-entry acceptance checks
+  await expect(page.locator("#sheetCount")).toHaveText("1 slip");
+  await expect(page.locator("#sheetTotal")).toContainText("100.00");
+
+  if (testInfo.project.name === "mobile") {
+    await expect(row).toHaveCSS("display", "grid");
+
+    for (const selector of [
+      ".sheet-date",
+      ".sheet-amount",
+      ".sheet-items",
+      ".sheet-remove",
+    ]) {
+      const control = row.locator(selector);
+      await expect(control).toBeVisible();
+
+      const bounds = await control.boundingBox();
+      expect(bounds.height).toBeGreaterThanOrEqual(44);
+    }
+
+    expect(await page.locator(".sheet-scroll").evaluate(
+      element => element.scrollWidth <= element.clientWidth + 1
+    )).toBe(true);
+
+    expect(await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth
+    )).toBe(true);
+  } else {
+    await expect(row).toHaveCSS("display", "table-row");
+  }
+
+  // Adding and removing an empty row must preserve the batch.
+  const initialRows = await page.locator("#sheetRows tr").count();
+
+  await page.locator("#addSheetRow").click();
+  await expect(page.locator("#sheetRows tr"))
+    .toHaveCount(initialRows + 1);
+
+  await page.locator("#sheetRows tr").last()
+    .locator(".sheet-remove").click();
+
+  await expect(page.locator("#sheetRows tr"))
+    .toHaveCount(initialRows);
+
+  await expect(page.locator("#sheetTotal")).toContainText("100.00");
+  await expect(row.locator(".sheet-items")).toHaveValue(description);
+
+  // Review must show the same amount, identity and description.
+  await page.locator("#reviewSheet").click();
+  await expect(page.locator("#sheetReview")).toBeVisible();
+  await expect(page.locator("#sheetReview")).toContainText("100.00");
+  await expect(page.locator("#sheetReview")).toContainText(description);
+  await expect(page.locator("#sheetReview"))
+    .toContainText("Worker " + suffix);
+
   let originalRequest;
   await page.route("**/api/paper/slips/batch", async (route) => {
     originalRequest = {
@@ -126,6 +358,37 @@ test("complete paper workflow, buyer statement, guard lookup and installed app a
   await expect(page.locator("#notice")).toContainText("Connection unavailable");
   await expect(row.locator(".sheet-items")).toBeDisabled();
   await expect(page.locator("#sheetFixedField")).toBeDisabled();
+
+  // V2.1 pending transaction navigation protection
+  if (testInfo.project.name === "mobile") {
+    await expect(page.locator("#sheetForm"))
+      .toHaveAttribute("data-pending", "true");
+
+    const nav = page.locator("#mobileNav");
+
+    for (const name of ["Home", "Balances", "Payments"]) {
+      await nav.getByRole("button", {
+        name, exact: true
+      }).click();
+
+      await expect(page.locator("#notice"))
+        .toContainText("Resolve save status before leaving");
+
+      await expect(page.locator("#sheetForm"))
+        .toBeVisible();
+
+      await expect(row.locator(".sheet-items"))
+        .toHaveValue(description);
+
+      await expect(row.locator(".sheet-items"))
+        .toBeDisabled();
+
+      await expect(nav.getByRole("button", {
+        name: "Purchases", exact: true
+      })).toHaveAttribute("aria-current", "page");
+    }
+  }
+
   const retryRequest = page.waitForRequest(
     (req) =>
       req.url().endsWith("/api/paper/slips/batch") && req.method() === "POST",
@@ -144,6 +407,63 @@ test("complete paper workflow, buyer statement, guard lookup and installed app a
   const savedSlip = matchingSlips[0];
   expect(savedSlip.item_description).toBe(description);
   await page.locator('[data-collect="' + savedSlip.id + '"]').click();
+
+  // V2.1 weekly settlement acceptance checks
+  await expect(page.locator(".settlement-page-head")).toBeVisible();
+  await expect(page.locator(".settlement-editor")).toBeVisible();
+  await expect(page.locator(".settlement-balance"))
+    .toContainText("100.00");
+
+  const paymentAmount = page.locator("#collectForm [name=amount]");
+
+  await expect(paymentAmount).toHaveValue("100.00");
+  await expect(paymentAmount).toHaveAttribute("max", "100.00");
+  await expect(paymentAmount).toHaveAttribute("step", ".01");
+
+  // Verify payment limits without submitting a transaction.
+  await paymentAmount.fill("100.01");
+  expect(await paymentAmount.evaluate(
+    input => input.validity.rangeOverflow
+  )).toBe(true);
+
+  await paymentAmount.fill("0");
+  expect(await paymentAmount.evaluate(
+    input => input.validity.rangeUnderflow
+  )).toBe(true);
+
+  // Full payment shortcut must restore the exact remaining balance.
+  await page.locator("#payFull").click();
+  await expect(paymentAmount).toHaveValue("100.00");
+
+  // Both existing payment methods must remain available.
+  const paymentMethod = page.locator("#collectForm [name=method]");
+  await paymentMethod.selectOption("CASH");
+  await expect(paymentMethod).toHaveValue("CASH");
+  await paymentMethod.selectOption("PAYROLL");
+  await expect(paymentMethod).toHaveValue("PAYROLL");
+
+  if (testInfo.project.name === "mobile") {
+    await expect(page.locator(".settlement-filters"))
+      .toHaveCSS("display", "grid");
+
+    for (const selector of [
+      "[name=amount]",
+      "[name=method]",
+      "[name=collectionDate]",
+      "[name=reference]",
+      "#payFull"
+    ]) {
+      const control = page.locator("#collectForm " + selector);
+      await expect(control).toBeVisible();
+      const bounds = await control.boundingBox();
+      expect(bounds.height).toBeGreaterThanOrEqual(44);
+    }
+
+    expect(await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth
+    )).toBe(true);
+  }
+
   await page.locator("#collectForm [name=amount]").fill("30.00");
   page.once("dialog", (dialog) => dialog.accept());
   await page
@@ -178,6 +498,35 @@ test("complete paper workflow, buyer statement, guard lookup and installed app a
   await page.locator("#requiredPasswordForm button").click();
   await expect(page.locator("#view .metric")).toContainText("70.00");
   await expect(page.locator("#view")).toContainText("Purchase");
+
+  // V2.1 buyer mobile navigation
+  if (testInfo.project.name === "mobile") {
+    const nav = page.locator("#mobileNav");
+
+    await expect(nav.locator("button")).toHaveCount(2);
+
+    await expect(nav.getByRole("button", {
+      name: "Account", exact: true
+    })).toHaveAttribute("aria-current", "page");
+
+    await nav.getByRole("button", {
+      name: "Profile", exact: true
+    }).click();
+
+    await expect(page.locator("#profileForm")).toBeVisible();
+
+    await nav.getByRole("button", {
+      name: "Account", exact: true
+    }).click();
+
+    await expect(page.locator("#view .metric"))
+      .toContainText("70.00");
+
+    await expect(nav.getByRole("button", {
+      name: "Purchases", exact: true
+    })).toHaveCount(0);
+  }
+
   await page.locator("#logout").click();
   await page.locator("#loginForm [name=username]").fill("guard-" + suffix);
   await page.locator("#loginForm [name=password]").fill("GuardTemporary123");
@@ -196,6 +545,34 @@ test("complete paper workflow, buyer statement, guard lookup and installed app a
   await page.locator("#lookup button").click();
   await expect(page.locator("#result")).toContainText("PENDING DEBT");
   await expect(page.locator("#nav")).not.toContainText("Accounts");
+
+  // V2.1 guard mobile navigation
+  if (testInfo.project.name === "mobile") {
+    const nav = page.locator("#mobileNav");
+
+    await expect(nav.locator("button")).toHaveCount(2);
+
+    await expect(nav.getByRole("button", {
+      name: "Verify", exact: true
+    })).toHaveAttribute("aria-current", "page");
+
+    await nav.getByRole("button", {
+      name: "Profile", exact: true
+    }).click();
+
+    await expect(page.locator("#profileForm")).toBeVisible();
+
+    await nav.getByRole("button", {
+      name: "Verify", exact: true
+    }).click();
+
+    await expect(page.locator("#lookup")).toBeVisible();
+
+    await expect(nav.getByRole("button", {
+      name: "Payments", exact: true
+    })).toHaveCount(0);
+  }
+
   expect(
     await page.evaluate(
       () => document.documentElement.scrollWidth <= innerWidth,
@@ -240,4 +617,144 @@ test("complete paper workflow, buyer statement, guard lookup and installed app a
     .toBe(0);
   await expect(page.locator("#view")).toContainText("Reversed");
   expect(errors).toEqual([]);
+});
+
+
+test("V2.1 cashier permissions and recovery navigation", async ({
+  page,
+  request,
+}, testInfo) => {
+  const suffix = crypto.randomUUID().slice(0, 8);
+  const username = "cashier-" + suffix;
+
+  const login = await request.post("/api/login", {
+    data: {
+      username: "admin",
+      password: "BrowserAdmin12345",
+    },
+  });
+
+  expect(login.ok()).toBeTruthy();
+
+  const created = await request.post("/api/users", {
+    headers: {
+      "Idempotency-Key": crypto.randomUUID(),
+    },
+    data: {
+      name: "Cashier " + suffix,
+      username,
+      password: "CashierTemporary123",
+      role: "CASHIER",
+      creditLimitMinor: 0,
+    },
+  });
+
+  expect(created.ok(), await created.text()).toBeTruthy();
+
+  await page.goto("/");
+
+  await page.locator("#loginForm [name=username]")
+    .fill(username);
+
+  await page.locator("#loginForm [name=password]")
+    .fill("CashierTemporary123");
+
+  await page.locator("#loginForm button").click();
+
+  const passwordForm = page.locator("#requiredPasswordForm");
+
+  await expect(passwordForm).toBeVisible();
+  await expect(page.locator("#mobileNav")).toBeHidden();
+
+  await passwordForm.locator("[name=currentPassword]")
+    .fill("CashierTemporary123");
+
+  await passwordForm.locator("[name=newPassword]")
+    .fill("CashierPermanent123");
+
+  await passwordForm.locator("[name=confirmPassword]")
+    .fill("CashierPermanent123");
+
+  await passwordForm.locator("button").click();
+
+  await expect(page.locator("#dashboardContent"))
+    .toBeVisible();
+
+  const nav = page.locator("#nav");
+
+  for (const tab of [
+    "Dashboard",
+    "Paper slips",
+    "People & departments",
+    "Debt monitor",
+    "Collections",
+    "Weekly report",
+    "My profile",
+  ]) {
+    await expect(nav.locator(`[data-tab="${tab}"]`))
+      .toHaveCount(1);
+  }
+
+  for (const tab of ["Accounts", "Corrections", "Audit"]) {
+    await expect(nav.locator(`[data-tab="${tab}"]`))
+      .toHaveCount(0);
+  }
+
+  const mobile = page.locator("#mobileNav");
+
+  if (testInfo.project.name === "mobile") {
+    await expect(mobile).toBeVisible();
+    await expect(mobile.locator("button")).toHaveCount(4);
+
+    for (const [name, tab] of [
+      ["Purchases", "Paper slips"],
+      ["Balances", "Debt monitor"],
+      ["Payments", "Collections"],
+      ["Home", "Dashboard"],
+    ]) {
+      const shortcut = mobile.getByRole("button", {
+        name, exact: true,
+      });
+
+      await shortcut.click();
+
+      await expect(shortcut)
+        .toHaveAttribute("aria-current", "page");
+
+      await expect(nav.locator(`[data-tab="${tab}"]`))
+        .toHaveAttribute("aria-current", "page");
+
+      await expect(page.locator("#view"))
+        .toHaveAttribute("aria-busy", "false");
+    }
+  } else {
+    await expect(mobile).toBeHidden();
+  }
+
+  // Verify the recovery event synchronizes navigation.
+  await nav.locator('[data-tab="Paper slips"]')
+    .evaluate(button => button.click());
+
+  await expect(page.locator("#sheetForm")).toBeVisible();
+
+  await page.evaluate(() => {
+    window.dispatchEvent(
+      new Event("canteen:recover-submission")
+    );
+  });
+
+  await expect(page.locator("#dashboardContent"))
+    .toBeVisible();
+
+  await expect(nav.locator('[data-tab="Dashboard"]'))
+    .toHaveAttribute("aria-current", "page");
+
+  await expect(mobile.locator('[data-shortcut="Dashboard"]'))
+    .toHaveAttribute("aria-current", "page");
+
+  await expect(mobile.locator('[aria-current="page"]'))
+    .toHaveCount(1);
+
+  await expect(page.locator("#navToggle"))
+    .toHaveText("Menu · Dashboard");
 });
